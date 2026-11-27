@@ -727,6 +727,7 @@ func Test_validDNSName(t *testing.T) {
 		{"fqdn trailing dot", "example.sub.example.com.", true},
 		{"txt registry prefix", "a-bukanlautan.sub.example.com", true},
 		{"wildcard leftmost", "*.example.com", true},
+		{"txt registry wildcard replacement", "a-wildcard.example.com", true},
 		{"srv underscore labels", "_nginx._tcp.example.sub.example.com", true},
 		// invalid
 		{"empty", "", false},
@@ -736,6 +737,8 @@ func Test_validDNSName(t *testing.T) {
 		{"query marker", "foo.example.com?x=1", false},
 		{"whitespace", "foo .example.com", false},
 		{"wildcard not leftmost", "sub.*.example.com", false},
+		// TXT ownership name for *.example.com without --txt-wildcard-replacement
+		{"txt registry wildcard no replacement", "a-*.example.com", false},
 		// real payloads from the traversal finding
 		{"traversal ancestor", "x/../../example.com/mud.sub.example.com", false},
 		{"traversal query", "www/../../other.example.com/www?q=.sub.example.com", false},
