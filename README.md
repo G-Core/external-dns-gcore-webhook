@@ -8,7 +8,9 @@ ExternalDNS is a Kubernetes add-on for automatically managing Domain Name System
 To use ExternalDNS with Gcore you need to get API token from https://accounts.gcore.com/profile/api-tokens.
 
 As of `v0.1.7`, the webhook no longer skips TXT records and handles them normally.
-For wildcard hosts, use the `--txt-wildcard-replacement` option on the `external-dns` container:
+For wildcard hosts, the `--txt-wildcard-replacement` option on the `external-dns` container is **required**.
+Without it, ExternalDNS names the ownership TXT record for `*.example.com` as `a-*.example.com`; the webhook rejects that name as invalid,
+skips the TXT record with a warning, and ExternalDNS cannot take ownership of the wildcard record:
 
 ```yaml
       containers:
