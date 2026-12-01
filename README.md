@@ -40,6 +40,9 @@ stringData:
 
 retrieve your own permanent API token from https://accounts.gcore.com/profile/api-tokens
 
+Optional: `GCORE_API_URL` overrides the Gcore API root (default `https://api.gcore.com`).
+A value ending with `/dns` (the DNS API root used by older versions) is also accepted.
+
 `$ kubectl apply -f secret.yaml`
 
 external-dns-gcore.yaml
