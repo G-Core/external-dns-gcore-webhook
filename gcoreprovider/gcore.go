@@ -16,11 +16,12 @@ package gcoreprovider
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
-	gdns "github.com/G-Core/gcore-dns-sdk-go"
+	"github.com/G-Core/gcore-go/option"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 	"sigs.k8s.io/external-dns/endpoint"
@@ -34,15 +35,10 @@ const (
 	EnvAPIToken  = "GCORE_PERMANENT_API_TOKEN"
 	logDryRun    = "[DryRun] "
 	maxTimeout   = 60 * time.Second
+	// requestTimeout bounds one API request attempt, like the previous SDK's HTTP client timeout.
+	requestTimeout = 10 * time.Second
+	userAgentName  = "external-dns-gcore-webhook"
 )
-
-type dnsManager interface {
-	AddZoneRRSet(ctx context.Context,
-		zone, recordName, recordType string,
-		values []gdns.ResourceRecord, ttl int, opts ...gdns.AddZoneOpt) error
-	AllZonesWithRecords(ctx context.Context, nameFilters []string) ([]gdns.Zone, error)
-	DeleteRRSetRecord(ctx context.Context, zone, name, recordType string, contents ...string) error
-}
 
 type DnsProvider struct {
 	provider.BaseProvider
@@ -50,42 +46,60 @@ type DnsProvider struct {
 	dryRun bool
 }
 
-func setClientBaseURL(client interface{}, apiUrl string) (*gdns.Client, error) {
-	c, ok := client.(*gdns.Client)
-	if !ok {
-		return nil, fmt.Errorf("type assertion to *gdns.Client failed")
-	}
-
-	var err error
-	c.BaseURL, err = url.Parse(apiUrl)
-	if err != nil {
-		return nil, fmt.Errorf("failed parsing %s url: %w", apiUrl, err)
-	}
-
-	return c, nil
-}
-
-func NewProvider(domainFilter endpoint.DomainFilter, apiUrl, apiKey string, dryRun bool) (*DnsProvider, error) {
+// NewProvider creates the Gcore DNS provider. apiUrl overrides the API root
+// (default https://api.gcore.com); version is the webhook version used in the
+// User-Agent header.
+func NewProvider(domainFilter endpoint.DomainFilter, apiUrl, apiKey, version string, dryRun bool) (*DnsProvider, error) {
 	log.Infof("%s: starting init provider: filters=%+v , dryRun=%v",
 		ProviderName, domainFilter.Filters, dryRun)
 	defer log.Infof("%s: finishing init provider", ProviderName)
 	if apiKey == "" {
 		return nil, EnvError("empty " + EnvAPIToken)
 	}
-	p := &DnsProvider{
-		client: gdns.NewClient(gdns.PermanentAPIKeyAuth(apiKey)),
-		dryRun: dryRun,
+	opts := []option.RequestOption{
+		option.WithEnvironmentProduction(),
+		option.WithAPIKey(apiKey),
+		option.WithRequestTimeout(requestTimeout),
+		option.WithMiddleware(userAgentMiddleware(version)),
 	}
-
 	if apiUrl != "" {
-		newClient, err := setClientBaseURL(p.client, apiUrl)
+		baseURL, err := apiBaseURL(apiUrl)
 		if err != nil {
 			return nil, err
 		}
-		p.client = newClient
+		log.Infof("%s: using API URL %s", ProviderName, baseURL.Redacted())
+		opts = append(opts, option.WithBaseURL(baseURL.String()))
 	}
+	return &DnsProvider{
+		client: newGcoreClient(opts...),
+		dryRun: dryRun,
+	}, nil
+}
 
-	return p, nil
+// apiBaseURL parses the GCORE_API_URL value. The value is the API root. A
+// trailing "/dns" segment is removed: the previous SDK expected the DNS API
+// root there, and gcore-go adds "dns/" to every path itself.
+func apiBaseURL(apiUrl string) (*url.URL, error) {
+	u, err := url.Parse(apiUrl)
+	if err != nil {
+		return nil, fmt.Errorf("failed parsing %s url: %w", EnvAPIURL, err)
+	}
+	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/dns")
+	u.RawPath = ""
+	return u, nil
+}
+
+// userAgentMiddleware prefixes the SDK User-Agent ("Gcore/Go <sdk-version>")
+// with the webhook name and version.
+func userAgentMiddleware(version string) option.Middleware {
+	if version == "" {
+		version = "unknown"
+	}
+	prefix := userAgentName + "/" + version
+	return func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		req.Header.Set("User-Agent", strings.TrimSpace(prefix+" "+req.Header.Get("User-Agent")))
+		return next(req)
+	}
 }
 
 func (p *DnsProvider) Records(rootCtx context.Context) ([]*endpoint.Endpoint, error) {
@@ -148,8 +162,9 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 		if zone == "" {
 			continue
 		}
-		if !validDNSName(d.DNSName) {
-			log.Warnf("%s: skipping change with invalid DNS name %q", ProviderName, d.DNSName)
+		if !validDNSName(d.DNSName) || !validRecordType(d.RecordType) {
+			log.Warnf("%s: skipping change with invalid DNS name %q or record type %q",
+				ProviderName, d.DNSName, d.RecordType)
 			continue
 		}
 		recordValues := make([]string, 0)
@@ -185,8 +200,9 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 		if zone == "" {
 			continue
 		}
-		if !validDNSName(d.DNSName) {
-			log.Warnf("%s: skipping change with invalid DNS name %q", ProviderName, d.DNSName)
+		if !validDNSName(d.DNSName) || !validRecordType(d.RecordType) {
+			log.Warnf("%s: skipping change with invalid DNS name %q or record type %q",
+				ProviderName, d.DNSName, d.RecordType)
 			continue
 		}
 		recordValues := make([]string, 0)
@@ -218,11 +234,12 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 		if zone == "" {
 			continue
 		}
-		if !validDNSName(c.DNSName) {
-			log.Warnf("%s: skipping change with invalid DNS name %q", ProviderName, c.DNSName)
+		if !validDNSName(c.DNSName) || !validRecordType(c.RecordType) {
+			log.Warnf("%s: skipping change with invalid DNS name %q or record type %q",
+				ProviderName, c.DNSName, c.RecordType)
 			continue
 		}
-		recordValues := make([]gdns.ResourceRecord, 0)
+		recordValues := make([]resourceRecord, 0)
 		errMsg := make([]string, 0)
 		for _, content := range c.Targets {
 			appliedChanges.created++
@@ -232,9 +249,10 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 				continue
 			}
 			log.Debug(msg)
-			rr := gdns.ResourceRecord{Enabled: true}
-			rr.SetContent(c.RecordType, unescapeOwnershipTXTRecordValue(content))
-			recordValues = append(recordValues, rr)
+			recordValues = append(recordValues, resourceRecord{
+				Enabled: true,
+				Content: contentFromValue(c.RecordType, unescapeOwnershipTXTRecordValue(content)),
+			})
 			errMsg = append(errMsg, msg)
 		}
 		gr1.Go(func() error {
@@ -257,11 +275,12 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 		if zone == "" {
 			continue
 		}
-		if !validDNSName(c.DNSName) {
-			log.Warnf("%s: skipping change with invalid DNS name %q", ProviderName, c.DNSName)
+		if !validDNSName(c.DNSName) || !validRecordType(c.RecordType) {
+			log.Warnf("%s: skipping change with invalid DNS name %q or record type %q",
+				ProviderName, c.DNSName, c.RecordType)
 			continue
 		}
-		recordValues := make([]gdns.ResourceRecord, 0)
+		recordValues := make([]resourceRecord, 0)
 		errMsg := make([]string, 0)
 		// find content diff to add
 		for _, content := range unexistingTargets(c, changes.UpdateOld, true) {
@@ -272,9 +291,10 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 				continue
 			}
 			log.Debug(msg)
-			rr := gdns.ResourceRecord{Enabled: true}
-			rr.SetContent(c.RecordType, unescapeOwnershipTXTRecordValue(content))
-			recordValues = append(recordValues, rr)
+			recordValues = append(recordValues, resourceRecord{
+				Enabled: true,
+				Content: contentFromValue(c.RecordType, unescapeOwnershipTXTRecordValue(content)),
+			})
 			errMsg = append(errMsg, msg)
 		}
 		if len(recordValues) == 0 {
@@ -318,8 +338,9 @@ func (p *DnsProvider) AdjustEndpoints(endpoints []*endpoint.Endpoint) ([]*endpoi
 		if ep == nil {
 			continue
 		}
-		if !validDNSName(ep.DNSName) {
-			log.Warnf("%s: dropping endpoint with invalid DNS name %q", ProviderName, ep.DNSName)
+		if !validDNSName(ep.DNSName) || !validRecordType(ep.RecordType) {
+			log.Warnf("%s: dropping endpoint with invalid DNS name %q or record type %q",
+				ProviderName, ep.DNSName, ep.RecordType)
 			continue
 		}
 		adjusted = append(adjusted, ep)
@@ -329,8 +350,8 @@ func (p *DnsProvider) AdjustEndpoints(endpoints []*endpoint.Endpoint) ([]*endpoi
 
 // validDNSName reports whether name is a plain hostname safe to embed in the
 // Gcore API path. It rejects "/", "..", "?", "#", whitespace and any byte
-// outside the DNS allowlist: otherwise the SDK's path.Join/Clean collapses
-// "../" and redirects the write out of the intended zone.
+// outside the DNS allowlist: the SDK puts the name into the path as is, and URL
+// resolution collapses "../", which redirects the write out of the intended zone.
 func validDNSName(name string) bool {
 	name = strings.TrimSuffix(name, ".")
 	if name == "" || len(name) > 253 {
@@ -357,6 +378,24 @@ func validDNSName(name string) bool {
 			default:
 				return false
 			}
+		}
+	}
+	return true
+}
+
+// validRecordType reports whether recordType is safe to embed in the Gcore API
+// path: 1-10 upper-case letters or digits, starting with a letter (A, AAAA,
+// CNAME, TXT, ...). Like the name, the type is put into the path as is.
+func validRecordType(recordType string) bool {
+	if recordType == "" || len(recordType) > 10 {
+		return false
+	}
+	for i, r := range recordType {
+		switch {
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9' && i > 0:
+		default:
+			return false
 		}
 	}
 	return true
