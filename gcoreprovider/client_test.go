@@ -127,9 +127,17 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusConflict, "rrset is already exists")
 				return
 			}
+			if hasDuplicateContent(req.Body) {
+				writeError(w, http.StatusBadRequest, "two or more records have same content")
+				return
+			}
 			f.rrsets[key] = req.Body
 			writeJSON(w, req.Body)
 		case http.MethodPut:
+			if hasDuplicateContent(req.Body) {
+				writeError(w, http.StatusBadRequest, "two or more records have same content")
+				return
+			}
 			f.rrsets[key] = req.Body
 			writeJSON(w, req.Body)
 		case http.MethodDelete:
@@ -144,6 +152,22 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		writeError(w, http.StatusBadRequest, "unexpected")
 	}
+}
+
+// hasDuplicateContent reports whether two records of an RRset body have the
+// same content; the live API rejects such a write with 400.
+func hasDuplicateContent(body map[string]any) bool {
+	records, _ := body["resource_records"].([]any)
+	seen := map[string]bool{}
+	for _, r := range records {
+		rec, _ := r.(map[string]any)
+		content, _ := json.Marshal(rec["content"])
+		if seen[string(content)] {
+			return true
+		}
+		seen[string(content)] = true
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -487,5 +511,114 @@ func TestProvider_invalidRecordTypeIsSkipped(t *testing.T) {
 	}
 	if len(adjusted) != 1 || adjusted[0].RecordType != "A" {
 		t.Errorf("AdjustEndpoints = %v, want only the A record", adjusted)
+	}
+}
+
+// TestGcoreClient_AddZoneRRSet_idempotent checks that adding values the RRset
+// already has does not write duplicates, which the API rejects: a retry after
+// a failed or timed-out write must succeed.
+func TestGcoreClient_AddZoneRRSet_idempotent(t *testing.T) {
+	const existing = `{"ttl": 120, "resource_records": [
+		{"content": ["heritage=external-dns,external-dns/owner=default"], "enabled": true},
+		{"content": ["v=spf1 -all"], "enabled": false}]}`
+	tests := []struct {
+		name       string
+		values     []string
+		ttl        int
+		wantWrites []string
+		wantBody   map[string]any // body of the PUT, when not nil
+	}{
+		{
+			name:   "all values present, same ttl: no write",
+			values: []string{"heritage=external-dns,external-dns/owner=default"},
+			ttl:    120,
+		},
+		{
+			name:       "present but disabled: enabled, no duplicate",
+			values:     []string{"v=spf1 -all"},
+			ttl:        120,
+			wantWrites: []string{"PUT /dns/v2/zones/test.com/my.test.com/TXT"},
+			wantBody: map[string]any{
+				"ttl": float64(120),
+				"resource_records": []any{
+					map[string]any{"content": []any{"heritage=external-dns,external-dns/owner=default"}, "enabled": true},
+					map[string]any{"content": []any{"v=spf1 -all"}, "enabled": true},
+				},
+			},
+		},
+		{
+			name:       "one new and one present: only the new one is added",
+			values:     []string{"heritage=external-dns,external-dns/owner=default", "new"},
+			ttl:        120,
+			wantWrites: []string{"PUT /dns/v2/zones/test.com/my.test.com/TXT"},
+			wantBody: map[string]any{
+				"ttl": float64(120),
+				"resource_records": []any{
+					map[string]any{"content": []any{"new"}, "enabled": true},
+					map[string]any{"content": []any{"heritage=external-dns,external-dns/owner=default"}, "enabled": true},
+					map[string]any{"content": []any{"v=spf1 -all"}, "enabled": false},
+				},
+			},
+		},
+		{
+			name:       "all values present, new ttl: ttl updated",
+			values:     []string{"heritage=external-dns,external-dns/owner=default"},
+			ttl:        300,
+			wantWrites: []string{"PUT /dns/v2/zones/test.com/my.test.com/TXT"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := newFakeAPI(t, "test.com")
+			api.setRRSet("test.com", "my.test.com", "TXT", existing)
+			p := newTestProvider(t, api)
+
+			values := make([]resourceRecord, 0, len(tt.values))
+			for _, v := range tt.values {
+				values = append(values, resourceRecord{Content: contentFromValue("TXT", v), Enabled: true})
+			}
+			if err := p.client.AddZoneRRSet(context.Background(), "test.com", "my.test.com", "TXT", values, tt.ttl); err != nil {
+				t.Fatalf("AddZoneRRSet: %v", err)
+			}
+			var got []string
+			for _, w := range api.writes() {
+				got = append(got, requestLine(w))
+			}
+			if !reflect.DeepEqual(got, tt.wantWrites) {
+				t.Fatalf("writes = %q, want %q", got, tt.wantWrites)
+			}
+			if tt.wantBody != nil {
+				if body := api.writes()[0].Body; !reflect.DeepEqual(body, tt.wantBody) {
+					t.Errorf("PUT body:\n got  %v\n want %v", body, tt.wantBody)
+				}
+			}
+		})
+	}
+}
+
+// TestProvider_ApplyChanges_retryAfterPartialCreate replays the stand failure:
+// the TXT ownership record was written, the run failed, and external-dns sends
+// the same Create again. The second run must succeed without a duplicate.
+func TestProvider_ApplyChanges_retryAfterPartialCreate(t *testing.T) {
+	api := newFakeAPI(t, "test.com")
+	api.setRRSet("test.com", "my.test.com", "TXT",
+		`{"ttl": 10, "resource_records": [{"content": ["heritage=external-dns,external-dns/owner=default"], "enabled": true}]}`)
+	p := newTestProvider(t, api)
+
+	err := p.ApplyChanges(context.Background(), &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			endpoint.NewEndpointWithTTL("my.test.com", "TXT", 10, `"heritage=external-dns,external-dns/owner=default"`),
+			endpoint.NewEndpointWithTTL("my.test.com", "A", 10, "1.1.1.1"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyChanges: %v", err)
+	}
+	var got []string
+	for _, w := range api.writes() {
+		got = append(got, requestLine(w))
+	}
+	if want := []string{"POST /dns/v2/zones/test.com/my.test.com/A"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("writes = %q, want %q", got, want)
 	}
 }

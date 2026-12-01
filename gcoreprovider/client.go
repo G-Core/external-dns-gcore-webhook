@@ -106,9 +106,9 @@ func (c *gcoreClient) AllZonesWithRecords(ctx context.Context, nameFilters []str
 	return zones, nil
 }
 
-// AddZoneRRSet creates the RRset or appends values to the existing one. The
-// existing records, their enabled state and meta, and the RRset meta and pickers
-// are kept.
+// AddZoneRRSet creates the RRset or adds the missing values to the existing one.
+// The existing records, their enabled state and meta, and the RRset meta and
+// pickers are kept.
 func (c *gcoreClient) AddZoneRRSet(ctx context.Context, zone, recordName, recordType string,
 	values []resourceRecord, ttl int) error {
 	zone, recordName = strings.Trim(zone, "."), strings.Trim(recordName, ".")
@@ -139,10 +139,36 @@ func (c *gcoreClient) AddZoneRRSet(ctx context.Context, zone, recordName, record
 		return fmt.Errorf("get rrset %s %s: %w", recordName, recordType, err)
 	}
 
-	records := make([]resourceRecord, 0, len(values)+len(current.ResourceRecords))
-	records = append(records, values...)
-	records = append(records, outputRecords(current.ResourceRecords)...)
-	return c.replace(ctx, zone, recordName, recordType, int64(ttl), current, records)
+	// Add only values the RRset does not have yet: the API rejects an RRset with
+	// duplicate content, so a retry after a failed or timed-out write would
+	// otherwise fail forever. A matching disabled record is enabled instead.
+	existing := outputRecords(current.ResourceRecords)
+	changed := current.Ttl != int64(ttl)
+	added := make([]resourceRecord, 0, len(values))
+	for _, v := range values {
+		i := indexOfContent(existing, contentToString(v.Content))
+		switch {
+		case i < 0:
+			added = append(added, v)
+			changed = true
+		case v.Enabled && !existing[i].Enabled:
+			existing[i].Enabled = true
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return c.replace(ctx, zone, recordName, recordType, int64(ttl), current, append(added, existing...))
+}
+
+func indexOfContent(records []resourceRecord, content string) int {
+	for i, r := range records {
+		if contentToString(r.Content) == content {
+			return i
+		}
+	}
+	return -1
 }
 
 // DeleteRRSetRecord removes the records whose content matches one of contents.
