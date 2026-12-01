@@ -195,10 +195,16 @@ func newTestProvider(t *testing.T, api *fakeAPI) *DnsProvider {
 
 func requestLine(r fakeRequest) string { return r.Method + " " + r.Path }
 
+// TestProvider_ApplyChanges_updateSingleTarget replaces the only target of an
+// RRset with GeoDNS settings. The RRset must be updated with one PUT, not
+// deleted and recreated, so its meta and pickers are kept.
 func TestProvider_ApplyChanges_updateSingleTarget(t *testing.T) {
 	api := newFakeAPI(t, "test.com")
-	api.setRRSet("test.com", "my.test.com", "A",
-		`{"ttl":10,"resource_records":[{"content":["1.1.1.1"],"enabled":true}]}`)
+	api.setRRSet("test.com", "my.test.com", "A", `{
+		"ttl": 10,
+		"meta": {"notes": "manual"},
+		"pickers": [{"type": "geodns", "strict": true}, {"type": "first_n", "limit": 1}],
+		"resource_records": [{"content": ["1.1.1.1"], "enabled": true}]}`)
 	p := newTestProvider(t, api)
 
 	err := p.ApplyChanges(context.Background(), &plan.Changes{
@@ -217,19 +223,131 @@ func TestProvider_ApplyChanges_updateSingleTarget(t *testing.T) {
 		"GET /dns/v2/zones",
 		"GET /dns/v2/zones/test.com",
 		"GET /dns/v2/zones/test.com/my.test.com/A",
-		"DELETE /dns/v2/zones/test.com/my.test.com/A",
-		"GET /dns/v2/zones/test.com/my.test.com/A",
-		"POST /dns/v2/zones/test.com/my.test.com/A",
+		"PUT /dns/v2/zones/test.com/my.test.com/A",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("requests:\n got  %q\n want %q", got, want)
 	}
 	wantBody := map[string]any{
-		"ttl":              float64(10),
+		"ttl":  float64(10),
+		"meta": map[string]any{"notes": "manual"},
+		"pickers": []any{
+			map[string]any{"type": "geodns", "strict": true},
+			map[string]any{"type": "first_n", "limit": float64(1)},
+		},
 		"resource_records": []any{map[string]any{"content": []any{"1.2.3.4"}, "enabled": true}},
 	}
-	if body := api.reqs[5].Body; !reflect.DeepEqual(body, wantBody) {
-		t.Errorf("POST body = %v, want %v", body, wantBody)
+	if body := api.reqs[3].Body; !reflect.DeepEqual(body, wantBody) {
+		t.Errorf("PUT body:\n got  %v\n want %v", body, wantBody)
+	}
+}
+
+// TestGcoreClient_UpdateRRSet covers the write UpdateRRSet sends for each
+// outcome of removing and adding values.
+func TestGcoreClient_UpdateRRSet(t *testing.T) {
+	const rrset = `{"ttl": 120, "meta": {"notes": "manual"}, "pickers": [{"type": "first_n", "limit": 1}],
+		"resource_records": [
+			{"content": ["1.1.1.1"], "enabled": true},
+			{"content": ["1.1.1.2"], "enabled": false, "meta": {"weight": 5}}]}`
+	rr := func(v string) resourceRecord { return resourceRecord{Content: []any{v}, Enabled: true} }
+	tests := []struct {
+		name       string
+		existing   string // rrset JSON; empty means no rrset
+		remove     []string
+		add        []resourceRecord
+		ttl        int
+		wantWrites []string
+		wantBody   map[string]any // body of the write, when not nil
+	}{
+		{
+			name:       "partial replacement keeps the rest, meta and pickers",
+			existing:   rrset,
+			remove:     []string{"1.1.1.1"},
+			add:        []resourceRecord{rr("1.1.1.3")},
+			ttl:        60,
+			wantWrites: []string{"PUT /dns/v2/zones/test.com/my.test.com/A"},
+			wantBody: map[string]any{
+				"ttl":     float64(60),
+				"meta":    map[string]any{"notes": "manual"},
+				"pickers": []any{map[string]any{"type": "first_n", "limit": float64(1)}},
+				"resource_records": []any{
+					map[string]any{"content": []any{"1.1.1.3"}, "enabled": true},
+					map[string]any{"content": []any{"1.1.1.2"}, "enabled": false, "meta": map[string]any{"weight": float64(5)}},
+				},
+			},
+		},
+		{
+			name:       "removal only keeps the rrset ttl",
+			existing:   rrset,
+			remove:     []string{"1.1.1.1"},
+			ttl:        0,
+			wantWrites: []string{"PUT /dns/v2/zones/test.com/my.test.com/A"},
+			wantBody: map[string]any{
+				"ttl":     float64(120),
+				"meta":    map[string]any{"notes": "manual"},
+				"pickers": []any{map[string]any{"type": "first_n", "limit": float64(1)}},
+				"resource_records": []any{
+					map[string]any{"content": []any{"1.1.1.2"}, "enabled": false, "meta": map[string]any{"weight": float64(5)}},
+				},
+			},
+		},
+		{
+			name:       "removing every value deletes the rrset",
+			existing:   rrset,
+			remove:     []string{"1.1.1.1", "1.1.1.2"},
+			wantWrites: []string{"DELETE /dns/v2/zones/test.com/my.test.com/A"},
+		},
+		{
+			name:       "missing rrset is created",
+			add:        []resourceRecord{rr("1.1.1.3")},
+			ttl:        60,
+			wantWrites: []string{"POST /dns/v2/zones/test.com/my.test.com/A"},
+			wantBody: map[string]any{
+				"ttl":              float64(60),
+				"resource_records": []any{map[string]any{"content": []any{"1.1.1.3"}, "enabled": true}},
+			},
+		},
+		{
+			name:   "missing rrset with nothing to add is left alone",
+			remove: []string{"1.1.1.1"},
+		},
+		{
+			name:     "empty rrset with nothing to change is left alone",
+			existing: `{"ttl": 120, "resource_records": []}`,
+			remove:   []string{"1.1.1.1"},
+		},
+		{
+			name:     "values already in place: no write",
+			existing: rrset,
+			remove:   []string{"9.9.9.9"},
+			add:      []resourceRecord{rr("1.1.1.1")},
+			ttl:      120,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := newFakeAPI(t, "test.com")
+			if tt.existing != "" {
+				api.setRRSet("test.com", "my.test.com", "A", tt.existing)
+			}
+			p := newTestProvider(t, api)
+
+			if err := p.client.UpdateRRSet(context.Background(), "test.com", "my.test.com", "A", tt.remove, tt.add, tt.ttl); err != nil {
+				t.Fatalf("UpdateRRSet: %v", err)
+			}
+			var got []string
+			for _, w := range api.writes() {
+				got = append(got, requestLine(w))
+			}
+			if !reflect.DeepEqual(got, tt.wantWrites) {
+				t.Fatalf("writes = %q, want %q", got, tt.wantWrites)
+			}
+			if tt.wantBody != nil {
+				if body := api.writes()[0].Body; !reflect.DeepEqual(body, tt.wantBody) {
+					t.Errorf("body:\n got  %v\n want %v", body, tt.wantBody)
+				}
+			}
+		})
 	}
 }
 
