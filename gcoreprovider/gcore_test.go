@@ -19,27 +19,31 @@ import (
 	"reflect"
 	"testing"
 
-	gdns "github.com/G-Core/gcore-dns-sdk-go"
 	"sigs.k8s.io/external-dns/endpoint"
 	"sigs.k8s.io/external-dns/plan"
 )
 
 type dnsManagerMock struct {
-	addZoneRRSet      func(ctx context.Context, zone, recordName, recordType string, values []gdns.ResourceRecord, ttl int) error
-	zonesWithRecords  func(ctx context.Context, filters []string) ([]gdns.Zone, error)
+	addZoneRRSet      func(ctx context.Context, zone, recordName, recordType string, values []resourceRecord, ttl int) error
+	zonesWithRecords  func(ctx context.Context, filters []string) ([]zone, error)
 	deleteRRSetRecord func(ctx context.Context, zone, name, recordType string, contents ...string) error
+	updateRRSet       func(ctx context.Context, zone, name, recordType string, remove []string, add []resourceRecord, ttl int) error
 }
 
 func (d dnsManagerMock) AddZoneRRSet(ctx context.Context,
 	zone, recordName, recordType string,
-	values []gdns.ResourceRecord, ttl int, _ ...gdns.AddZoneOpt) error {
+	values []resourceRecord, ttl int) error {
 	return d.addZoneRRSet(ctx, zone, recordName, recordType, values, ttl)
 }
-func (d dnsManagerMock) AllZonesWithRecords(ctx context.Context, filters []string) ([]gdns.Zone, error) {
+func (d dnsManagerMock) AllZonesWithRecords(ctx context.Context, filters []string) ([]zone, error) {
 	return d.zonesWithRecords(ctx, filters)
 }
 func (d dnsManagerMock) DeleteRRSetRecord(ctx context.Context, zone, name, recordType string, contents ...string) error {
 	return d.deleteRRSetRecord(ctx, zone, name, recordType, contents...)
+}
+func (d dnsManagerMock) UpdateRRSet(ctx context.Context, zone, name, recordType string,
+	remove []string, add []resourceRecord, ttl int) error {
+	return d.updateRRSet(ctx, zone, name, recordType, remove, add, ttl)
 }
 
 func Test_dnsProvider_Records(t *testing.T) {
@@ -64,11 +68,11 @@ func Test_dnsProvider_Records(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{
+						filters []string) ([]zone, error) {
+						return []zone{
 							{
 								Name: "example.com",
-								Records: []gdns.ZoneRecord{
+								Records: []zoneRecord{
 									{
 										Name:         "test.example.com",
 										Type:         "A",
@@ -97,11 +101,11 @@ func Test_dnsProvider_Records(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{Filters: []string{"example.com"}},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{
+						filters []string) ([]zone, error) {
+						return []zone{
 							{
 								Name: "example.com",
-								Records: []gdns.ZoneRecord{
+								Records: []zoneRecord{
 									{
 										Name:         "test.example.com",
 										Type:         "A",
@@ -130,7 +134,7 @@ func Test_dnsProvider_Records(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{Filters: []string{"example.com"}},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
+						filters []string) ([]zone, error) {
 						return nil, fmt.Errorf("test")
 					},
 				},
@@ -148,11 +152,11 @@ func Test_dnsProvider_Records(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{
+						filters []string) ([]zone, error) {
+						return []zone{
 							{
 								Name: "example.com",
-								Records: []gdns.ZoneRecord{
+								Records: []zoneRecord{
 									{
 										Name:         "test.example.com",
 										Type:         "TXT",
@@ -182,11 +186,11 @@ func Test_dnsProvider_Records(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{
+						filters []string) ([]zone, error) {
+						return []zone{
 							{
 								Name: "example.com",
-								Records: []gdns.ZoneRecord{
+								Records: []zoneRecord{
 									{
 										Name:         "test.example.com",
 										Type:         "TXT",
@@ -215,11 +219,11 @@ func Test_dnsProvider_Records(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{
+						filters []string) ([]zone, error) {
+						return []zone{
 							{
 								Name: "example.com",
-								Records: []gdns.ZoneRecord{
+								Records: []zoneRecord{
 									{
 										Name: "test.example.com",
 										Type: "TXT",
@@ -291,8 +295,8 @@ func Test_dnsProvider_GetDomainFilter(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{{Name: "example.com"}}, nil
+						filters []string) ([]zone, error) {
+						return []zone{{Name: "example.com"}}, nil
 					},
 				},
 				dryRun: false,
@@ -305,8 +309,8 @@ func Test_dnsProvider_GetDomainFilter(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{}, nil
+						filters []string) ([]zone, error) {
+						return []zone{}, nil
 					},
 				},
 				dryRun: false,
@@ -350,8 +354,8 @@ func Test_dnsProvider_ApplyChanges(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{{Name: "test.com"}}, nil
+						filters []string) ([]zone, error) {
+						return []zone{{Name: "test.com"}}, nil
 					},
 					deleteRRSetRecord: func(ctx context.Context, zone, name, recordType string, contents ...string) error {
 						if zone == "test.com" && name == "my.test.com" && recordType == "A" && contents[0] == "1.1.1.1" {
@@ -378,8 +382,8 @@ func Test_dnsProvider_ApplyChanges(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{{Name: "test.com"}}, nil
+						filters []string) ([]zone, error) {
+						return []zone{{Name: "test.com"}}, nil
 					},
 					deleteRRSetRecord: func(ctx context.Context, zone, name, recordType string, contents ...string) error {
 						if zone == "test.com" && name == ".my.test.com" && recordType == "A" && contents[0] == "1.1.1.1" {
@@ -406,8 +410,8 @@ func Test_dnsProvider_ApplyChanges(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{{Name: "test.com"}}, nil
+						filters []string) ([]zone, error) {
+						return []zone{{Name: "test.com"}}, nil
 					},
 				},
 				dryRun: false,
@@ -428,8 +432,8 @@ func Test_dnsProvider_ApplyChanges(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{{Name: "test.com"}}, nil
+						filters []string) ([]zone, error) {
+						return []zone{{Name: "test.com"}}, nil
 					},
 					deleteRRSetRecord: func(ctx context.Context, zone, name, recordType string, contents ...string) error {
 						if zone == "test.com" && name == "my.test.com" && recordType == "A" && contents[0] == "1.1.1.1" {
@@ -456,10 +460,10 @@ func Test_dnsProvider_ApplyChanges(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{{Name: "test.com"}}, nil
+						filters []string) ([]zone, error) {
+						return []zone{{Name: "test.com"}}, nil
 					},
-					addZoneRRSet: func(ctx context.Context, zone, recordName, recordType string, values []gdns.ResourceRecord, ttl int) error {
+					addZoneRRSet: func(ctx context.Context, zone, recordName, recordType string, values []resourceRecord, ttl int) error {
 						if zone == "test.com" &&
 							ttl == 10 &&
 							recordName == "my.test.com" &&
@@ -488,10 +492,10 @@ func Test_dnsProvider_ApplyChanges(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{{Name: "test.com"}}, nil
+						filters []string) ([]zone, error) {
+						return []zone{{Name: "test.com"}}, nil
 					},
-					addZoneRRSet: func(ctx context.Context, zone, recordName, recordType string, values []gdns.ResourceRecord, ttl int) error {
+					addZoneRRSet: func(ctx context.Context, zone, recordName, recordType string, values []resourceRecord, ttl int) error {
 						if zone == "test.com" &&
 							ttl == 10 &&
 							recordName == "my.test.com" &&
@@ -522,8 +526,8 @@ func Test_dnsProvider_ApplyChanges(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{{Name: "test.com"}}, nil
+						filters []string) ([]zone, error) {
+						return []zone{{Name: "test.com"}}, nil
 					},
 					deleteRRSetRecord: func(ctx context.Context, zone, name, recordType string, contents ...string) error {
 						if zone == "test.com" && name == "my.test.com" && recordType == "TXT" &&
@@ -554,27 +558,21 @@ func Test_dnsProvider_ApplyChanges(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{{Name: "test.com"}}, nil
+						filters []string) ([]zone, error) {
+						return []zone{{Name: "test.com"}}, nil
 					},
-					deleteRRSetRecord: func(ctx context.Context, zone, name, recordType string, contents ...string) error {
-						if zone == "test.com" && name == "my.test.com" && recordType == "TXT" &&
-							len(contents) == 1 &&
-							contents[0] == "heritage=external-dns,external-dns/owner=default" {
-							return nil
-						}
-						return fmt.Errorf("deleteRRSetRecord wrong params: zone=%s name=%s type=%s contents=%+v",
-							zone, name, recordType, contents)
-					},
-					addZoneRRSet: func(ctx context.Context, zone, recordName, recordType string, values []gdns.ResourceRecord, ttl int) error {
+					updateRRSet: func(ctx context.Context, zone, name, recordType string,
+						remove []string, add []resourceRecord, ttl int) error {
 						if zone == "test.com" && ttl == 10 &&
-							recordName == "my.test.com" && recordType == "TXT" &&
-							len(values) == 1 &&
-							values[0].Content[0] == "heritage=external-dns,external-dns/owner=new" {
+							name == "my.test.com" && recordType == "TXT" &&
+							len(remove) == 1 &&
+							remove[0] == "heritage=external-dns,external-dns/owner=default" &&
+							len(add) == 1 &&
+							add[0].Content[0] == "heritage=external-dns,external-dns/owner=new" {
 							return nil
 						}
-						return fmt.Errorf("addZoneRRSet wrong params: zone=%s name=%s type=%s values=%+v ttl=%d",
-							zone, recordName, recordType, values, ttl)
+						return fmt.Errorf("updateRRSet wrong params: zone=%s name=%s type=%s remove=%+v add=%+v ttl=%d",
+							zone, name, recordType, remove, add, ttl)
 					},
 				},
 				dryRun: false,
@@ -600,25 +598,22 @@ func Test_dnsProvider_ApplyChanges(t *testing.T) {
 				domainFilter: endpoint.DomainFilter{},
 				client: dnsManagerMock{
 					zonesWithRecords: func(ctx context.Context,
-						filters []string) ([]gdns.Zone, error) {
-						return []gdns.Zone{{Name: "test.com"}}, nil
+						filters []string) ([]zone, error) {
+						return []zone{{Name: "test.com"}}, nil
 					},
-					deleteRRSetRecord: func(ctx context.Context, zone, name, recordType string, contents ...string) error {
-						if zone == "test.com" && name == "my.test.com" && recordType == "A" && contents[0] == "1.1.1.1" {
-							return nil
-						}
-						return fmt.Errorf("deleteRRSetRecord wrong params: %s %s %s %+v",
-							zone, name, recordType, contents)
-					},
-					addZoneRRSet: func(ctx context.Context, zone, recordName, recordType string, values []gdns.ResourceRecord, ttl int) error {
+					// my1.test.com has the same targets in UpdateOld and UpdateNew: no call.
+					updateRRSet: func(ctx context.Context, zone, name, recordType string,
+						remove []string, add []resourceRecord, ttl int) error {
 						if zone == "test.com" &&
 							ttl == 10 &&
-							recordName == "my.test.com" &&
+							name == "my.test.com" &&
 							recordType == "A" &&
-							values[0].Content[0] == "1.2.3.4" {
+							len(remove) == 1 && remove[0] == "1.1.1.1" &&
+							len(add) == 1 && add[0].Content[0] == "1.2.3.4" {
 							return nil
 						}
-						return fmt.Errorf("addZoneRRSet wrong params")
+						return fmt.Errorf("updateRRSet wrong params: %s %s %s remove=%+v add=%+v ttl=%d",
+							zone, name, recordType, remove, add, ttl)
 					},
 				},
 				dryRun: false,
