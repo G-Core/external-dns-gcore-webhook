@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/G-Core/gcore-go/dns"
@@ -44,6 +45,7 @@ type dnsManager interface {
 	AddZoneRRSet(ctx context.Context, zone, recordName, recordType string, values []resourceRecord, ttl int) error
 	AllZonesWithRecords(ctx context.Context, nameFilters []string) ([]zone, error)
 	DeleteRRSetRecord(ctx context.Context, zone, name, recordType string, contents ...string) error
+	UpdateRRSet(ctx context.Context, zone, name, recordType string, remove []string, add []resourceRecord, ttl int) error
 }
 
 // gcoreClient implements dnsManager on top of the gcore-go DNS service. It keeps
@@ -115,25 +117,7 @@ func (c *gcoreClient) AddZoneRRSet(ctx context.Context, zone, recordName, record
 
 	current, err := c.zones.Rrsets.Get(ctx, recordType, dns.ZoneRrsetGetParams{ZoneName: zone, RrsetName: recordName})
 	if isNotFound(err) {
-		records := make([]dns.ZoneRrsetNewParamsResourceRecord, 0, len(values))
-		for _, v := range values {
-			records = append(records, dns.ZoneRrsetNewParamsResourceRecord{
-				Content: v.Content,
-				Enabled: param.NewOpt(v.Enabled),
-				Meta:    v.Meta,
-			})
-		}
-		// No retries: a retried create of an RRset that now exists only returns 409 again.
-		_, err = c.zones.Rrsets.New(ctx, recordType, dns.ZoneRrsetNewParams{
-			ZoneName:        zone,
-			RrsetName:       recordName,
-			ResourceRecords: records,
-			Ttl:             param.NewOpt(int64(ttl)),
-		}, option.WithMaxRetries(0))
-		if err != nil {
-			return fmt.Errorf("create rrset %s %s: %w", recordName, recordType, err)
-		}
-		return nil
+		return c.create(ctx, zone, recordName, recordType, values, ttl)
 	}
 	if err != nil {
 		return fmt.Errorf("get rrset %s %s: %w", recordName, recordType, err)
@@ -160,6 +144,90 @@ func (c *gcoreClient) AddZoneRRSet(ctx context.Context, zone, recordName, record
 		return nil
 	}
 	return c.replace(ctx, zone, recordName, recordType, int64(ttl), current, append(added, existing...))
+}
+
+// UpdateRRSet removes the values in remove and adds the values in add with one
+// read and one write. The RRset is not deleted and recreated when every value
+// is replaced, so its meta and pickers are kept. ttl is applied only when
+// values are added; a removal alone keeps the RRset TTL. The RRset is deleted
+// when no values remain.
+func (c *gcoreClient) UpdateRRSet(ctx context.Context, zone, name, recordType string,
+	remove []string, add []resourceRecord, ttl int) error {
+	zone, name = strings.Trim(zone, "."), strings.Trim(name, ".")
+
+	current, err := c.zones.Rrsets.Get(ctx, recordType, dns.ZoneRrsetGetParams{ZoneName: zone, RrsetName: name})
+	if isNotFound(err) {
+		if len(add) == 0 {
+			return nil
+		}
+		return c.create(ctx, zone, name, recordType, add, ttl)
+	}
+	if err != nil {
+		return fmt.Errorf("get rrset %s %s: %w", name, recordType, err)
+	}
+
+	changed := false
+	kept := make([]resourceRecord, 0, len(current.ResourceRecords))
+	for _, r := range outputRecords(current.ResourceRecords) {
+		if slices.Contains(remove, contentToString(r.Content)) {
+			changed = true
+			continue
+		}
+		kept = append(kept, r)
+	}
+	newTTL := current.Ttl
+	added := make([]resourceRecord, 0, len(add))
+	if len(add) > 0 {
+		newTTL = int64(ttl)
+		changed = changed || newTTL != current.Ttl
+	}
+	for _, v := range add {
+		i := indexOfContent(kept, contentToString(v.Content))
+		switch {
+		case i < 0:
+			added = append(added, v)
+			changed = true
+		case v.Enabled && !kept[i].Enabled:
+			kept[i].Enabled = true
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+
+	records := append(added, kept...)
+	if len(records) == 0 {
+		_, err = c.zones.Rrsets.Delete(ctx, recordType, dns.ZoneRrsetDeleteParams{ZoneName: zone, RrsetName: name})
+		if err != nil && !isNotFound(err) {
+			return fmt.Errorf("delete rrset %s %s: %w", name, recordType, err)
+		}
+		return nil
+	}
+	return c.replace(ctx, zone, name, recordType, newTTL, current, records)
+}
+
+// create creates a new RRset with values.
+func (c *gcoreClient) create(ctx context.Context, zone, name, recordType string, values []resourceRecord, ttl int) error {
+	records := make([]dns.ZoneRrsetNewParamsResourceRecord, 0, len(values))
+	for _, v := range values {
+		records = append(records, dns.ZoneRrsetNewParamsResourceRecord{
+			Content: v.Content,
+			Enabled: param.NewOpt(v.Enabled),
+			Meta:    v.Meta,
+		})
+	}
+	// No retries: a retried create of an RRset that now exists only returns 409 again.
+	_, err := c.zones.Rrsets.New(ctx, recordType, dns.ZoneRrsetNewParams{
+		ZoneName:        zone,
+		RrsetName:       name,
+		ResourceRecords: records,
+		Ttl:             param.NewOpt(int64(ttl)),
+	}, option.WithMaxRetries(0))
+	if err != nil {
+		return fmt.Errorf("create rrset %s %s: %w", name, recordType, err)
+	}
+	return nil
 }
 
 func indexOfContent(records []resourceRecord, content string) int {

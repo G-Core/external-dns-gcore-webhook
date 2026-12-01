@@ -149,14 +149,14 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 	ctx, cancel := p.ctxWithMyTimeout(rootCtx)
 	defer cancel()
 	gr1, _ := errgroup.WithContext(ctx)
-	gr2, _ := errgroup.WithContext(ctx)
 	extractZone := p.zoneFromDNSNameGetter()
 	appliedChanges := struct {
 		created uint
 		deleted uint
 		updated uint
 	}{}
-	// prepare zone to add changes by removing outdated records
+	// update records: remove outdated targets and add new ones with one write,
+	// so the RRset (and its meta and pickers) survives a full target replacement
 	for _, d := range changes.UpdateNew {
 		d := d
 		zone := extractZone(d.DNSName)
@@ -168,7 +168,8 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 				ProviderName, d.DNSName, d.RecordType)
 			continue
 		}
-		recordValues := make([]string, 0)
+		remove := make([]string, 0)
+		add := make([]resourceRecord, 0)
 		errMsg := make([]string, 0)
 		// find content diff to delete
 		for _, content := range unexistingTargets(d, changes.UpdateOld, false) {
@@ -180,17 +181,32 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 				continue
 			}
 			log.Debug(msg)
-			recordValues = append(recordValues, unescapeOwnershipTXTRecordValue(content))
+			remove = append(remove, unescapeOwnershipTXTRecordValue(content))
 			errMsg = append(errMsg, msg)
 		}
-		if len(recordValues) == 0 {
+		// find content diff to add
+		for _, content := range unexistingTargets(d, changes.UpdateOld, true) {
+			appliedChanges.updated++
+			msg := fmt.Sprintf("update new %s %s %s", d.DNSName, d.RecordType, content)
+			if p.dryRun {
+				log.Info(logDryRun + msg)
+				continue
+			}
+			log.Debug(msg)
+			add = append(add, resourceRecord{
+				Enabled: true,
+				Content: contentFromValue(d.RecordType, unescapeOwnershipTXTRecordValue(content)),
+			})
+			errMsg = append(errMsg, msg)
+		}
+		if len(remove) == 0 && len(add) == 0 {
 			continue
 		}
-		gr2.Go(func() error {
+		gr1.Go(func() error {
 			err := errSafeWrap(strings.Join(errMsg, "; "),
-				p.client.DeleteRRSetRecord(ctx, zone, d.DNSName, d.RecordType, recordValues...))
-			log.Debugf("%s ApplyChanges.updateNew,DeleteRRSetRecord: %s %s %v ERR=%v",
-				ProviderName, d.DNSName, d.RecordType, recordValues, err)
+				p.client.UpdateRRSet(ctx, zone, d.DNSName, d.RecordType, remove, add, int(d.RecordTTL)))
+			log.Debugf("%s ApplyChanges.UpdateNew,UpdateRRSet: %s %s remove=%v add=%v ERR=%v",
+				ProviderName, d.DNSName, d.RecordType, remove, add, err)
 			return err
 		})
 	}
@@ -264,53 +280,7 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 			return err
 		})
 	}
-	// wait preparing before send updates to records
-	err := gr2.Wait()
-	if err != nil {
-		return fmt.Errorf("%s: apply changes: %w", ProviderName, err)
-	}
-	// add changes
-	for _, c := range changes.UpdateNew {
-		c := c
-		zone := extractZone(c.DNSName)
-		if zone == "" {
-			continue
-		}
-		if !validDNSName(c.DNSName) || !validRecordType(c.RecordType) {
-			log.Warnf("%s: skipping change with invalid DNS name %q or record type %q",
-				ProviderName, c.DNSName, c.RecordType)
-			continue
-		}
-		recordValues := make([]resourceRecord, 0)
-		errMsg := make([]string, 0)
-		// find content diff to add
-		for _, content := range unexistingTargets(c, changes.UpdateOld, true) {
-			appliedChanges.updated++
-			msg := fmt.Sprintf("update new %s %s %s", c.DNSName, c.RecordType, content)
-			if p.dryRun {
-				log.Info(logDryRun + msg)
-				continue
-			}
-			log.Debug(msg)
-			recordValues = append(recordValues, resourceRecord{
-				Enabled: true,
-				Content: contentFromValue(c.RecordType, unescapeOwnershipTXTRecordValue(content)),
-			})
-			errMsg = append(errMsg, msg)
-		}
-		if len(recordValues) == 0 {
-			continue
-		}
-		gr1.Go(func() error {
-			err := errSafeWrap(strings.Join(errMsg, "; "),
-				p.client.AddZoneRRSet(ctx, zone, c.DNSName, c.RecordType, recordValues, int(c.RecordTTL)))
-			log.Debugf("%s ApplyChanges.UpdateNew,AddZoneRRSet: %s %s %v ERR=%v",
-				ProviderName, c.DNSName, c.RecordType, recordValues, err)
-			return err
-		})
-	}
-	err = gr1.Wait()
-	if err != nil {
+	if err := gr1.Wait(); err != nil {
 		return fmt.Errorf("%s: apply changes: %w", ProviderName, err)
 	}
 	log.Infof("%s: finishing apply changes created=%d, deleted=%d, updated=%d",
