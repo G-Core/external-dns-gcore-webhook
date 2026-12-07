@@ -122,10 +122,10 @@ func (c *gcoreClient) AllZonesWithRecords(ctx context.Context, nameFilters []str
 // A value already in the RRset is not added again: the API rejects an RRset
 // with duplicate content, so a retry after a failed or timed-out write would
 // otherwise fail forever. A matching disabled record is enabled instead.
-// ttl is applied only when values are added; otherwise the RRset keeps its TTL.
+// A ttl above 0 is applied; 0 keeps the TTL of an existing RRset.
 func (c *gcoreClient) UpdateRRSet(ctx context.Context, zone, name, recordType string,
 	remove, add []string, ttl int) error {
-	if len(remove) == 0 && len(add) == 0 {
+	if len(remove) == 0 && len(add) == 0 && ttl <= 0 {
 		return nil
 	}
 	zone, name = strings.Trim(zone, "."), strings.Trim(name, ".")
@@ -142,7 +142,7 @@ func (c *gcoreClient) UpdateRRSet(ctx context.Context, zone, name, recordType st
 	}
 
 	newTTL := current.Ttl
-	if len(add) > 0 {
+	if ttl > 0 {
 		newTTL = int64(ttl)
 	}
 	changed := newTTL != current.Ttl

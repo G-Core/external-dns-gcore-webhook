@@ -316,6 +316,39 @@ func TestGcoreClient_UpdateRRSet(t *testing.T) {
 			remove:   []string{"1.1.1.1"},
 		},
 		{
+			name:       "ttl only change is applied",
+			existing:   rrset,
+			ttl:        300,
+			wantWrites: []string{"PUT /dns/v2/zones/test.com/my.test.com/A"},
+			wantBody: map[string]any{
+				"ttl":     float64(300),
+				"meta":    map[string]any{"notes": "manual"},
+				"pickers": []any{map[string]any{"type": "first_n", "limit": float64(1)}},
+				"resource_records": []any{
+					map[string]any{"content": []any{"1.1.1.1"}, "enabled": true},
+					map[string]any{"content": []any{"1.1.1.2"}, "enabled": false, "meta": map[string]any{"weight": float64(5)}},
+				},
+			},
+		},
+		{
+			name:     "same ttl and nothing else: no write",
+			existing: rrset,
+			ttl:      120,
+		},
+		{
+			name:       "ttl 0 keeps the rrset ttl when adding",
+			existing:   `{"ttl": 120, "resource_records": [{"content": ["1.1.1.1"], "enabled": true}]}`,
+			add:        []string{"1.1.1.3"},
+			wantWrites: []string{"PUT /dns/v2/zones/test.com/my.test.com/A"},
+			wantBody: map[string]any{
+				"ttl": float64(120),
+				"resource_records": []any{
+					map[string]any{"content": []any{"1.1.1.3"}, "enabled": true},
+					map[string]any{"content": []any{"1.1.1.1"}, "enabled": true},
+				},
+			},
+		},
+		{
 			name:     "removing a value the rrset does not have: no write",
 			existing: rrset,
 			remove:   []string{"9.9.9.9"},
@@ -838,5 +871,44 @@ func TestGcoreClient_writesAreNotRetried(t *testing.T) {
 				t.Errorf("writes = %+v, want one %s", w, method)
 			}
 		})
+	}
+}
+
+// TestProvider_ApplyChanges_ttlOnlyUpdate checks that an update that changes
+// only the TTL is written; before, external-dns planned it on every loop.
+func TestProvider_ApplyChanges_ttlOnlyUpdate(t *testing.T) {
+	api := newFakeAPI(t, "test.com")
+	api.setRRSet("test.com", "my.test.com", "A", `{"ttl": 10, "resource_records": [{"content": ["1.1.1.1"], "enabled": true}]}`)
+	api.setRRSet("test.com", "same.test.com", "A", `{"ttl": 10, "resource_records": [{"content": ["1.1.1.1"], "enabled": true}]}`)
+	p := newTestProvider(t, api)
+
+	err := p.ApplyChanges(context.Background(), &plan.Changes{
+		UpdateOld: []*endpoint.Endpoint{
+			endpoint.NewEndpointWithTTL("my.test.com", "A", 10, "1.1.1.1"),
+			endpoint.NewEndpointWithTTL("same.test.com", "A", 10, "1.1.1.1"),
+		},
+		UpdateNew: []*endpoint.Endpoint{
+			endpoint.NewEndpointWithTTL("my.test.com", "A", 300, "1.1.1.1"),
+			endpoint.NewEndpointWithTTL("same.test.com", "A", 10, "1.1.1.1"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyChanges: %v", err)
+	}
+	writes := api.writes()
+	if len(writes) != 1 || requestLine(writes[0]) != "PUT /dns/v2/zones/test.com/my.test.com/A" {
+		t.Fatalf("writes = %+v, want one PUT of my.test.com", writes)
+	}
+	want := map[string]any{
+		"ttl":              float64(300),
+		"resource_records": []any{map[string]any{"content": []any{"1.1.1.1"}, "enabled": true}},
+	}
+	if !reflect.DeepEqual(writes[0].Body, want) {
+		t.Errorf("PUT body:\n got  %v\n want %v", writes[0].Body, want)
+	}
+	for _, r := range api.reqs {
+		if strings.Contains(r.Path, "same.test.com") {
+			t.Errorf("unexpected request %s", requestLine(r))
+		}
 	}
 }

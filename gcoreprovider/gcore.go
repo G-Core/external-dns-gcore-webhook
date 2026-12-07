@@ -154,7 +154,8 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 	applied := map[string]int{}
 	// apply removes and adds targets of one endpoint with one RRset write, so an
 	// update that replaces every target keeps the RRset and its meta and pickers.
-	apply := func(action string, ep *endpoint.Endpoint, remove, add endpoint.Targets) {
+	// A ttl above 0 is applied to the RRset; 0 keeps its TTL.
+	apply := func(action string, ep *endpoint.Endpoint, remove, add endpoint.Targets, ttl int) {
 		zone := extractZone(ep.DNSName)
 		if zone == "" {
 			return
@@ -164,11 +165,11 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 				ProviderName, ep.DNSName, ep.RecordType)
 			return
 		}
-		if len(remove) == 0 && len(add) == 0 {
+		if len(remove) == 0 && len(add) == 0 && ttl <= 0 {
 			return
 		}
 		applied[action] += len(remove) + len(add)
-		msg := fmt.Sprintf("%s %s %s remove=%v add=%v", action, ep.DNSName, ep.RecordType, remove, add)
+		msg := fmt.Sprintf("%s %s %s remove=%v add=%v ttl=%d", action, ep.DNSName, ep.RecordType, remove, add, ttl)
 		if p.dryRun {
 			log.Info(logDryRun + msg)
 			return
@@ -176,17 +177,22 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 		log.Debug(msg)
 		gr.Go(func() error {
 			return errSafeWrap(msg, p.client.UpdateRRSet(ctx, zone, ep.DNSName, ep.RecordType,
-				unescapeTargets(remove), unescapeTargets(add), int(ep.RecordTTL)))
+				unescapeTargets(remove), unescapeTargets(add), ttl))
 		})
 	}
 	for _, ep := range changes.UpdateNew {
-		apply("update", ep, unexistingTargets(ep, changes.UpdateOld, false), unexistingTargets(ep, changes.UpdateOld, true))
+		remove, add := unexistingTargets(ep, changes.UpdateOld, false), unexistingTargets(ep, changes.UpdateOld, true)
+		ttl := 0
+		if len(remove) > 0 || len(add) > 0 || ttlChanged(ep, changes.UpdateOld) {
+			ttl = int(ep.RecordTTL)
+		}
+		apply("update", ep, remove, add, ttl)
 	}
 	for _, ep := range changes.Delete {
-		apply("delete", ep, ep.Targets, nil)
+		apply("delete", ep, ep.Targets, nil, 0)
 	}
 	for _, ep := range changes.Create {
-		apply("create", ep, nil, ep.Targets)
+		apply("create", ep, nil, ep.Targets, int(ep.RecordTTL))
 	}
 	if err := gr.Wait(); err != nil {
 		return fmt.Errorf("%s: apply changes: %w", ProviderName, err)
@@ -398,6 +404,16 @@ func unescapeOwnershipTXTRecordValue(value string) string {
 		return value[1 : len(value)-1]
 	}
 	return value
+}
+
+// ttlChanged reports whether ep has another TTL than its version in old.
+func ttlChanged(ep *endpoint.Endpoint, old []*endpoint.Endpoint) bool {
+	for _, o := range old {
+		if o.DNSName == ep.DNSName && o.RecordType == ep.RecordType {
+			return o.RecordTTL != ep.RecordTTL
+		}
+	}
+	return false
 }
 
 // unescapeTargets returns the targets as API values.
