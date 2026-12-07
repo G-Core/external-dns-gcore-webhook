@@ -249,12 +249,11 @@ func TestGcoreClient_UpdateRRSet(t *testing.T) {
 		"resource_records": [
 			{"content": ["1.1.1.1"], "enabled": true},
 			{"content": ["1.1.1.2"], "enabled": false, "meta": {"weight": 5}}]}`
-	rr := func(v string) resourceRecord { return resourceRecord{Content: []any{v}, Enabled: true} }
 	tests := []struct {
 		name       string
 		existing   string // rrset JSON; empty means no rrset
 		remove     []string
-		add        []resourceRecord
+		add        []string
 		ttl        int
 		wantWrites []string
 		wantBody   map[string]any // body of the write, when not nil
@@ -263,7 +262,7 @@ func TestGcoreClient_UpdateRRSet(t *testing.T) {
 			name:       "partial replacement keeps the rest, meta and pickers",
 			existing:   rrset,
 			remove:     []string{"1.1.1.1"},
-			add:        []resourceRecord{rr("1.1.1.3")},
+			add:        []string{"1.1.1.3"},
 			ttl:        60,
 			wantWrites: []string{"PUT /dns/v2/zones/test.com/my.test.com/A"},
 			wantBody: map[string]any{
@@ -299,7 +298,7 @@ func TestGcoreClient_UpdateRRSet(t *testing.T) {
 		},
 		{
 			name:       "missing rrset is created",
-			add:        []resourceRecord{rr("1.1.1.3")},
+			add:        []string{"1.1.1.3"},
 			ttl:        60,
 			wantWrites: []string{"POST /dns/v2/zones/test.com/my.test.com/A"},
 			wantBody: map[string]any{
@@ -317,10 +316,29 @@ func TestGcoreClient_UpdateRRSet(t *testing.T) {
 			remove:   []string{"1.1.1.1"},
 		},
 		{
+			name:     "removing a value the rrset does not have: no write",
+			existing: rrset,
+			remove:   []string{"9.9.9.9"},
+		},
+		{
+			name:       "a value repeated in add is added once",
+			add:        []string{"1.1.1.3", "1.1.1.3"},
+			existing:   `{"ttl": 60, "resource_records": [{"content": ["1.1.1.1"], "enabled": true}]}`,
+			ttl:        60,
+			wantWrites: []string{"PUT /dns/v2/zones/test.com/my.test.com/A"},
+			wantBody: map[string]any{
+				"ttl": float64(60),
+				"resource_records": []any{
+					map[string]any{"content": []any{"1.1.1.3"}, "enabled": true},
+					map[string]any{"content": []any{"1.1.1.1"}, "enabled": true},
+				},
+			},
+		},
+		{
 			name:     "values already in place: no write",
 			existing: rrset,
 			remove:   []string{"9.9.9.9"},
-			add:      []resourceRecord{rr("1.1.1.1")},
+			add:      []string{"1.1.1.1"},
 			ttl:      120,
 		},
 	}
@@ -351,7 +369,7 @@ func TestGcoreClient_UpdateRRSet(t *testing.T) {
 	}
 }
 
-func TestGcoreClient_AddZoneRRSet_keepsExisting(t *testing.T) {
+func TestGcoreClient_UpdateRRSet_addKeepsExisting(t *testing.T) {
 	api := newFakeAPI(t, "test.com")
 	api.setRRSet("test.com", "my.test.com", "A", `{
 		"ttl": 300,
@@ -363,10 +381,9 @@ func TestGcoreClient_AddZoneRRSet_keepsExisting(t *testing.T) {
 		]}`)
 	p := newTestProvider(t, api)
 
-	err := p.client.AddZoneRRSet(context.Background(), "test.com", "my.test.com.", "A",
-		[]resourceRecord{{Content: []any{"1.1.1.3"}, Enabled: true}}, 60)
+	err := p.client.UpdateRRSet(context.Background(), "test.com", "my.test.com.", "A", nil, []string{"1.1.1.3"}, 60)
 	if err != nil {
-		t.Fatalf("AddZoneRRSet: %v", err)
+		t.Fatalf("UpdateRRSet: %v", err)
 	}
 
 	writes := api.writes()
@@ -391,7 +408,7 @@ func TestGcoreClient_AddZoneRRSet_keepsExisting(t *testing.T) {
 	}
 }
 
-func TestGcoreClient_DeleteRRSetRecord(t *testing.T) {
+func TestGcoreClient_UpdateRRSet_removeSRV(t *testing.T) {
 	const srv1, srv2 = `[10, 20, 5060, "sip1.test.com."]`, `[10, 20, 5060, "sip2.test.com."]`
 	tests := []struct {
 		name       string
@@ -439,9 +456,9 @@ func TestGcoreClient_DeleteRRSetRecord(t *testing.T) {
 			}
 			p := newTestProvider(t, api)
 
-			err := p.client.DeleteRRSetRecord(context.Background(), "test.com", "_sip._udp.test.com", "SRV", tt.contents...)
+			err := p.client.UpdateRRSet(context.Background(), "test.com", "_sip._udp.test.com", "SRV", tt.contents, nil, 0)
 			if err != nil {
-				t.Fatalf("DeleteRRSetRecord: %v", err)
+				t.Fatalf("UpdateRRSet: %v", err)
 			}
 			var got []string
 			for _, w := range api.writes() {
@@ -459,7 +476,7 @@ func TestGcoreClient_DeleteRRSetRecord(t *testing.T) {
 	}
 }
 
-func TestGcoreClient_DeleteRRSetRecord_deleteNotFoundIsNotAnError(t *testing.T) {
+func TestGcoreClient_UpdateRRSet_deleteNotFoundIsNotAnError(t *testing.T) {
 	api := newFakeAPI(t, "test.com")
 	api.setRRSet("test.com", "my.test.com", "A", `{"ttl": 10, "resource_records": [{"content": ["1.1.1.1"], "enabled": true}]}`)
 	api.override = func(r *http.Request) int {
@@ -470,8 +487,8 @@ func TestGcoreClient_DeleteRRSetRecord_deleteNotFoundIsNotAnError(t *testing.T) 
 	}
 	p := newTestProvider(t, api)
 
-	if err := p.client.DeleteRRSetRecord(context.Background(), "test.com", "my.test.com", "A", "1.1.1.1"); err != nil {
-		t.Fatalf("DeleteRRSetRecord: %v", err)
+	if err := p.client.UpdateRRSet(context.Background(), "test.com", "my.test.com", "A", []string{"1.1.1.1"}, nil, 0); err != nil {
+		t.Fatalf("UpdateRRSet: %v", err)
 	}
 }
 
@@ -481,12 +498,11 @@ func TestGcoreClient_getErrorIsReturnedWithoutWrite(t *testing.T) {
 	p := newTestProvider(t, api)
 	ctx := context.Background()
 
-	if err := p.client.AddZoneRRSet(ctx, "test.com", "my.test.com", "A",
-		[]resourceRecord{{Content: []any{"1.1.1.1"}, Enabled: true}}, 10); err == nil {
-		t.Error("AddZoneRRSet: want error")
+	if err := p.client.UpdateRRSet(ctx, "test.com", "my.test.com", "A", nil, []string{"1.1.1.1"}, 10); err == nil {
+		t.Error("UpdateRRSet add: want error")
 	}
-	if err := p.client.DeleteRRSetRecord(ctx, "test.com", "my.test.com", "A", "1.1.1.1"); err == nil {
-		t.Error("DeleteRRSetRecord: want error")
+	if err := p.client.UpdateRRSet(ctx, "test.com", "my.test.com", "A", []string{"1.1.1.1"}, nil, 0); err == nil {
+		t.Error("UpdateRRSet remove: want error")
 	}
 	if w := api.writes(); len(w) != 0 {
 		t.Errorf("writes = %+v, want none", w)
@@ -505,9 +521,8 @@ func TestGcoreClient_retryKeepsUserAgent(t *testing.T) {
 	}
 	p := newTestProvider(t, api)
 
-	if err := p.client.AddZoneRRSet(context.Background(), "test.com", "my.test.com", "A",
-		[]resourceRecord{{Content: []any{"1.1.1.1"}, Enabled: true}}, 10); err != nil {
-		t.Fatalf("AddZoneRRSet: %v", err)
+	if err := p.client.UpdateRRSet(context.Background(), "test.com", "my.test.com", "A", nil, []string{"1.1.1.1"}, 10); err != nil {
+		t.Fatalf("UpdateRRSet: %v", err)
 	}
 	// The User-Agent of every request, the retried one included, is checked in fakeAPI.ServeHTTP.
 	var got []string
@@ -632,10 +647,10 @@ func TestProvider_invalidRecordTypeIsSkipped(t *testing.T) {
 	}
 }
 
-// TestGcoreClient_AddZoneRRSet_idempotent checks that adding values the RRset
+// TestGcoreClient_UpdateRRSet_addIdempotent checks that adding values the RRset
 // already has does not write duplicates, which the API rejects: a retry after
 // a failed or timed-out write must succeed.
-func TestGcoreClient_AddZoneRRSet_idempotent(t *testing.T) {
+func TestGcoreClient_UpdateRRSet_addIdempotent(t *testing.T) {
 	const existing = `{"ttl": 120, "resource_records": [
 		{"content": ["heritage=external-dns,external-dns/owner=default"], "enabled": true},
 		{"content": ["v=spf1 -all"], "enabled": false}]}`
@@ -691,12 +706,8 @@ func TestGcoreClient_AddZoneRRSet_idempotent(t *testing.T) {
 			api.setRRSet("test.com", "my.test.com", "TXT", existing)
 			p := newTestProvider(t, api)
 
-			values := make([]resourceRecord, 0, len(tt.values))
-			for _, v := range tt.values {
-				values = append(values, resourceRecord{Content: contentFromValue("TXT", v), Enabled: true})
-			}
-			if err := p.client.AddZoneRRSet(context.Background(), "test.com", "my.test.com", "TXT", values, tt.ttl); err != nil {
-				t.Fatalf("AddZoneRRSet: %v", err)
+			if err := p.client.UpdateRRSet(context.Background(), "test.com", "my.test.com", "TXT", nil, tt.values, tt.ttl); err != nil {
+				t.Fatalf("UpdateRRSet: %v", err)
 			}
 			var got []string
 			for _, w := range api.writes() {
@@ -738,5 +749,30 @@ func TestProvider_ApplyChanges_retryAfterPartialCreate(t *testing.T) {
 	}
 	if want := []string{"POST /dns/v2/zones/test.com/my.test.com/A"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("writes = %q, want %q", got, want)
+	}
+}
+
+// TestProvider_ApplyChanges_dryRunDoesNotWrite checks that a dry run only reads
+// the zone list on every ApplyChanges path.
+func TestProvider_ApplyChanges_dryRunDoesNotWrite(t *testing.T) {
+	api := newFakeAPI(t, "test.com")
+	api.setRRSet("test.com", "b.test.com", "A", `{"ttl": 10, "resource_records": [{"content": ["1.1.1.1"], "enabled": true}]}`)
+	api.setRRSet("test.com", "c.test.com", "A", `{"ttl": 10, "resource_records": [{"content": ["1.1.1.1"], "enabled": true}]}`)
+	p := newTestProvider(t, api)
+	p.dryRun = true
+
+	err := p.ApplyChanges(context.Background(), &plan.Changes{
+		Create:    []*endpoint.Endpoint{endpoint.NewEndpointWithTTL("a.test.com", "A", 10, "1.1.1.1")},
+		Delete:    []*endpoint.Endpoint{endpoint.NewEndpointWithTTL("b.test.com", "A", 10, "1.1.1.1")},
+		UpdateOld: []*endpoint.Endpoint{endpoint.NewEndpointWithTTL("c.test.com", "A", 10, "1.1.1.1")},
+		UpdateNew: []*endpoint.Endpoint{endpoint.NewEndpointWithTTL("c.test.com", "A", 10, "1.2.3.4")},
+	})
+	if err != nil {
+		t.Fatalf("ApplyChanges: %v", err)
+	}
+	for _, r := range api.reqs {
+		if r.Path != "/dns/v2/zones" && r.Path != "/dns/v2/zones/test.com" {
+			t.Errorf("unexpected request %s", requestLine(r))
+		}
 	}
 }

@@ -148,143 +148,50 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 		ProviderName, len(changes.Create), len(changes.Delete), len(changes.UpdateOld), len(changes.UpdateNew))
 	ctx, cancel := p.ctxWithMyTimeout(rootCtx)
 	defer cancel()
-	gr1, _ := errgroup.WithContext(ctx)
+	gr, _ := errgroup.WithContext(ctx)
 	extractZone := p.zoneFromDNSNameGetter()
-	appliedChanges := struct {
-		created uint
-		deleted uint
-		updated uint
-	}{}
-	// update records: remove outdated targets and add new ones with one write,
-	// so the RRset (and its meta and pickers) survives a full target replacement
-	for _, d := range changes.UpdateNew {
-		d := d
-		zone := extractZone(d.DNSName)
+	applied := map[string]int{}
+	// apply removes and adds targets of one endpoint with one RRset write, so an
+	// update that replaces every target keeps the RRset and its meta and pickers.
+	apply := func(action string, ep *endpoint.Endpoint, remove, add endpoint.Targets) {
+		zone := extractZone(ep.DNSName)
 		if zone == "" {
-			continue
+			return
 		}
-		if !validDNSName(d.DNSName) || !validRecordType(d.RecordType) {
+		if !validDNSName(ep.DNSName) || !validRecordType(ep.RecordType) {
 			log.Warnf("%s: skipping change with invalid DNS name %q or record type %q",
-				ProviderName, d.DNSName, d.RecordType)
-			continue
-		}
-		remove := make([]string, 0)
-		add := make([]resourceRecord, 0)
-		errMsg := make([]string, 0)
-		// find content diff to delete
-		for _, content := range unexistingTargets(d, changes.UpdateOld, false) {
-			appliedChanges.updated++
-			msg := fmt.Sprintf("update old %s %s %s",
-				d.DNSName, d.RecordType, content)
-			if p.dryRun {
-				log.Info(logDryRun + msg)
-				continue
-			}
-			log.Debug(msg)
-			remove = append(remove, unescapeOwnershipTXTRecordValue(content))
-			errMsg = append(errMsg, msg)
-		}
-		// find content diff to add
-		for _, content := range unexistingTargets(d, changes.UpdateOld, true) {
-			appliedChanges.updated++
-			msg := fmt.Sprintf("update new %s %s %s", d.DNSName, d.RecordType, content)
-			if p.dryRun {
-				log.Info(logDryRun + msg)
-				continue
-			}
-			log.Debug(msg)
-			add = append(add, resourceRecord{
-				Enabled: true,
-				Content: contentFromValue(d.RecordType, unescapeOwnershipTXTRecordValue(content)),
-			})
-			errMsg = append(errMsg, msg)
+				ProviderName, ep.DNSName, ep.RecordType)
+			return
 		}
 		if len(remove) == 0 && len(add) == 0 {
-			continue
+			return
 		}
-		gr1.Go(func() error {
-			err := errSafeWrap(strings.Join(errMsg, "; "),
-				p.client.UpdateRRSet(ctx, zone, d.DNSName, d.RecordType, remove, add, int(d.RecordTTL)))
-			log.Debugf("%s ApplyChanges.UpdateNew,UpdateRRSet: %s %s remove=%v add=%v ERR=%v",
-				ProviderName, d.DNSName, d.RecordType, remove, add, err)
-			return err
+		applied[action] += len(remove) + len(add)
+		msg := fmt.Sprintf("%s %s %s remove=%v add=%v", action, ep.DNSName, ep.RecordType, remove, add)
+		if p.dryRun {
+			log.Info(logDryRun + msg)
+			return
+		}
+		log.Debug(msg)
+		gr.Go(func() error {
+			return errSafeWrap(msg, p.client.UpdateRRSet(ctx, zone, ep.DNSName, ep.RecordType,
+				unescapeTargets(remove), unescapeTargets(add), int(ep.RecordTTL)))
 		})
 	}
-	// remove deleted records
-	for _, d := range changes.Delete {
-		d := d
-		zone := extractZone(d.DNSName)
-		if zone == "" {
-			continue
-		}
-		if !validDNSName(d.DNSName) || !validRecordType(d.RecordType) {
-			log.Warnf("%s: skipping change with invalid DNS name %q or record type %q",
-				ProviderName, d.DNSName, d.RecordType)
-			continue
-		}
-		recordValues := make([]string, 0)
-		errMsg := make([]string, 0)
-		for _, content := range d.Targets {
-			appliedChanges.deleted++
-			msg := fmt.Sprintf("delete %s %s %s",
-				d.DNSName, d.RecordType, content)
-			if p.dryRun {
-				log.Info(logDryRun + msg)
-				continue
-			}
-			log.Debug(msg)
-			recordValues = append(recordValues, unescapeOwnershipTXTRecordValue(content))
-			errMsg = append(errMsg, msg)
-		}
-		gr1.Go(func() error {
-			err := errSafeWrap(strings.Join(errMsg, "; "),
-				p.client.DeleteRRSetRecord(ctx, zone, d.DNSName, d.RecordType, recordValues...))
-			log.Debugf("%s ApplyChanges.Delete,DeleteRRSetRecord: %s %s %v ERR=%v",
-				ProviderName, d.DNSName, d.RecordType, recordValues, err)
-			return err
-		})
+	for _, ep := range changes.UpdateNew {
+		apply("update", ep, unexistingTargets(ep, changes.UpdateOld, false), unexistingTargets(ep, changes.UpdateOld, true))
 	}
-	// add created records
-	for _, c := range changes.Create {
-		c := c
-		zone := extractZone(c.DNSName)
-		if zone == "" {
-			continue
-		}
-		if !validDNSName(c.DNSName) || !validRecordType(c.RecordType) {
-			log.Warnf("%s: skipping change with invalid DNS name %q or record type %q",
-				ProviderName, c.DNSName, c.RecordType)
-			continue
-		}
-		recordValues := make([]resourceRecord, 0)
-		errMsg := make([]string, 0)
-		for _, content := range c.Targets {
-			appliedChanges.created++
-			msg := fmt.Sprintf("create %s %s %s", c.DNSName, c.RecordType, content)
-			if p.dryRun {
-				log.Info(logDryRun + msg)
-				continue
-			}
-			log.Debug(msg)
-			recordValues = append(recordValues, resourceRecord{
-				Enabled: true,
-				Content: contentFromValue(c.RecordType, unescapeOwnershipTXTRecordValue(content)),
-			})
-			errMsg = append(errMsg, msg)
-		}
-		gr1.Go(func() error {
-			err := errSafeWrap(strings.Join(errMsg, "; "),
-				p.client.AddZoneRRSet(ctx, zone, c.DNSName, c.RecordType, recordValues, int(c.RecordTTL)))
-			log.Debugf("%s ApplyChanges.Create,AddZoneRRSet: %s %s %v ERR=%v",
-				ProviderName, c.DNSName, c.RecordType, recordValues, err)
-			return err
-		})
+	for _, ep := range changes.Delete {
+		apply("delete", ep, ep.Targets, nil)
 	}
-	if err := gr1.Wait(); err != nil {
+	for _, ep := range changes.Create {
+		apply("create", ep, nil, ep.Targets)
+	}
+	if err := gr.Wait(); err != nil {
 		return fmt.Errorf("%s: apply changes: %w", ProviderName, err)
 	}
 	log.Infof("%s: finishing apply changes created=%d, deleted=%d, updated=%d",
-		ProviderName, appliedChanges.created, appliedChanges.deleted, appliedChanges.updated)
+		ProviderName, applied["create"], applied["delete"], applied["update"])
 	return nil
 }
 
@@ -490,4 +397,13 @@ func unescapeOwnershipTXTRecordValue(value string) string {
 		return value[1 : len(value)-1]
 	}
 	return value
+}
+
+// unescapeTargets returns the targets as API values.
+func unescapeTargets(targets endpoint.Targets) []string {
+	values := make([]string, 0, len(targets))
+	for _, t := range targets {
+		values = append(values, unescapeOwnershipTXTRecordValue(t))
+	}
+	return values
 }
