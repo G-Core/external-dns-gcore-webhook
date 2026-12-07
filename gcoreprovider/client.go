@@ -20,6 +20,13 @@ const (
 	zonesConcurrency = 10
 )
 
+// writeOnce turns off the gcore-go retries for RRset writes; reads keep them.
+// A write can fail on the client while the API still applies it (a slow
+// write on a large zone, a gateway error): a retry then sends the same large
+// write again or gets 409 for a create. external-dns runs the whole plan again
+// on its next loop, and the next run reads the RRset first.
+var writeOnce = option.WithMaxRetries(0)
+
 // zone is a DNS zone with the short form of its records.
 type zone struct {
 	Name    string
@@ -179,7 +186,7 @@ func (c *gcoreClient) UpdateRRSet(ctx context.Context, zone, name, recordType st
 
 	records := append(added, kept...)
 	if len(records) == 0 {
-		_, err = c.zones.Rrsets.Delete(ctx, recordType, dns.ZoneRrsetDeleteParams{ZoneName: zone, RrsetName: name})
+		_, err = c.zones.Rrsets.Delete(ctx, recordType, dns.ZoneRrsetDeleteParams{ZoneName: zone, RrsetName: name}, writeOnce)
 		if err != nil && !isNotFound(err) {
 			return fmt.Errorf("delete rrset %s %s: %w", name, recordType, err)
 		}
@@ -197,13 +204,12 @@ func (c *gcoreClient) create(ctx context.Context, zone, name, recordType string,
 			Enabled: param.NewOpt(true),
 		})
 	}
-	// No retries: a retried create of an RRset that now exists only returns 409 again.
 	_, err := c.zones.Rrsets.New(ctx, recordType, dns.ZoneRrsetNewParams{
 		ZoneName:        zone,
 		RrsetName:       name,
 		ResourceRecords: records,
 		Ttl:             param.NewOpt(int64(ttl)),
-	}, option.WithMaxRetries(0))
+	}, writeOnce)
 	if err != nil {
 		return fmt.Errorf("create rrset %s %s: %w", name, recordType, err)
 	}
@@ -232,7 +238,7 @@ func (c *gcoreClient) replace(ctx context.Context, zone, name, recordType string
 		params.Pickers = append(params.Pickers, picker)
 	}
 
-	if _, err := c.zones.Rrsets.Replace(ctx, recordType, params); err != nil {
+	if _, err := c.zones.Rrsets.Replace(ctx, recordType, params, writeOnce); err != nil {
 		return fmt.Errorf("update rrset %s %s: %w", name, recordType, err)
 	}
 	return nil

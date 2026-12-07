@@ -808,3 +808,35 @@ func TestGcoreClient_ZoneNames_pages(t *testing.T) {
 		t.Errorf("pages = %d, want 12", pages)
 	}
 }
+
+// TestGcoreClient_writesAreNotRetried checks that a failed RRset write is sent
+// once: the next external-dns run reads the RRset and writes again if needed.
+func TestGcoreClient_writesAreNotRetried(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			api := newFakeAPI(t, "test.com")
+			if method != http.MethodPost {
+				api.setRRSet("test.com", "my.test.com", "A", `{"ttl": 10, "resource_records": [
+					{"content": ["1.1.1.1"], "enabled": true}, {"content": ["1.1.1.2"], "enabled": true}]}`)
+			}
+			api.override = func(r *http.Request) int {
+				if r.Method == method {
+					return http.StatusServiceUnavailable
+				}
+				return 0
+			}
+			p := newTestProvider(t, api)
+
+			remove, add := []string(nil), []string{"1.1.1.3"}
+			if method == http.MethodDelete {
+				remove, add = []string{"1.1.1.1", "1.1.1.2"}, nil
+			}
+			if err := p.client.UpdateRRSet(context.Background(), "test.com", "my.test.com", "A", remove, add, 10); err == nil {
+				t.Fatal("UpdateRRSet: want error")
+			}
+			if w := api.writes(); len(w) != 1 || w[0].Method != method {
+				t.Errorf("writes = %+v, want one %s", w, method)
+			}
+		})
+	}
+}

@@ -35,8 +35,9 @@ const (
 	EnvAPIToken  = "GCORE_PERMANENT_API_TOKEN"
 	logDryRun    = "[DryRun] "
 	maxTimeout   = 60 * time.Second
-	// requestTimeout bounds one API request attempt. The previous SDK used 10s,
-	// which RRset writes on large zones regularly exceed.
+	// requestTimeout bounds one API request attempt. The previous SDK used 10s;
+	// RRset writes on a large zone took close to and over 10s on a test stand.
+	// An attempt that hits the timeout is not retried.
 	requestTimeout = 20 * time.Second
 	userAgentName  = "external-dns-gcore-webhook"
 )
