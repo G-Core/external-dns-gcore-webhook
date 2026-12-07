@@ -197,14 +197,14 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 
 func (p *DnsProvider) GetDomainFilter() endpoint.DomainFilter {
 	log.Debugf("%s: GetDomainFilter", ProviderName)
-	zs, err := p.client.AllZonesWithRecords(context.Background(), nil)
+	names, err := p.client.ZoneNames(context.Background(), nil)
 	if err != nil {
 		log.Errorf("%s: ERROR GetDomainFilter: %v", ProviderName, err)
 		return endpoint.DomainFilter{}
 	}
-	domains := make([]string, 0)
-	for _, z := range zs {
-		domains = append(domains, z.Name, "."+z.Name)
+	domains := make([]string, 0, 2*len(names))
+	for _, name := range names {
+		domains = append(domains, name, "."+name)
 	}
 	defer log.Debugf("%s: GetDomainFilter: %+v", ProviderName, domains)
 	return endpoint.NewDomainFilter(domains)

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -221,7 +222,6 @@ func TestProvider_ApplyChanges_updateSingleTarget(t *testing.T) {
 	}
 	want := []string{
 		"GET /dns/v2/zones",
-		"GET /dns/v2/zones/test.com",
 		"GET /dns/v2/zones/test.com/my.test.com/A",
 		"PUT /dns/v2/zones/test.com/my.test.com/A",
 	}
@@ -237,7 +237,7 @@ func TestProvider_ApplyChanges_updateSingleTarget(t *testing.T) {
 		},
 		"resource_records": []any{map[string]any{"content": []any{"1.2.3.4"}, "enabled": true}},
 	}
-	if body := api.reqs[3].Body; !reflect.DeepEqual(body, wantBody) {
+	if body := api.reqs[2].Body; !reflect.DeepEqual(body, wantBody) {
 		t.Errorf("PUT body:\n got  %v\n want %v", body, wantBody)
 	}
 }
@@ -774,5 +774,37 @@ func TestProvider_ApplyChanges_dryRunDoesNotWrite(t *testing.T) {
 		if r.Path != "/dns/v2/zones" && r.Path != "/dns/v2/zones/test.com" {
 			t.Errorf("unexpected request %s", requestLine(r))
 		}
+	}
+}
+
+// TestGcoreClient_ZoneNames_pages checks that zone listing follows every page,
+// past the 10 pages the previous SDK stopped at.
+func TestGcoreClient_ZoneNames_pages(t *testing.T) {
+	const total = 11*zonesPageLimit + 1
+	var pages int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages++
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		zones := []map[string]any{}
+		for i := offset; i < total && i < offset+zonesPageLimit; i++ {
+			zones = append(zones, map[string]any{"name": "z" + strconv.Itoa(i) + ".com"})
+		}
+		writeJSON(w, map[string]any{"zones": zones, "total_amount": total})
+	}))
+	t.Cleanup(srv.Close)
+	p, err := NewProvider(endpoint.DomainFilter{}, srv.URL, testAPIKey, "v1.2.3", false)
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+
+	names, err := p.client.ZoneNames(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ZoneNames: %v", err)
+	}
+	if len(names) != total || names[total-1] != "z"+strconv.Itoa(total-1)+".com" {
+		t.Errorf("got %d zones, want %d", len(names), total)
+	}
+	if pages != 12 {
+		t.Errorf("pages = %d, want 12", pages)
 	}
 }

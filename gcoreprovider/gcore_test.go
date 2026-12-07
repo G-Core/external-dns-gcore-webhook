@@ -28,6 +28,19 @@ type dnsManagerMock struct {
 	updateRRSet      func(ctx context.Context, zone, name, recordType string, remove, add []string, ttl int) error
 }
 
+// ZoneNames returns the names of the zones of zonesWithRecords.
+func (d dnsManagerMock) ZoneNames(ctx context.Context, filters []string) ([]string, error) {
+	zones, err := d.zonesWithRecords(ctx, filters)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(zones))
+	for _, z := range zones {
+		names = append(names, z.Name)
+	}
+	return names, nil
+}
+
 func (d dnsManagerMock) AllZonesWithRecords(ctx context.Context, filters []string) ([]zone, error) {
 	return d.zonesWithRecords(ctx, filters)
 }

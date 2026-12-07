@@ -16,8 +16,8 @@ import (
 
 const (
 	zonesPageLimit = 1000
-	// zonesMaxPages caps zone listing like the previous SDK did (10 x 1000 zones).
-	zonesMaxPages = 10
+	// zonesConcurrency bounds the parallel zone detail requests of one listing.
+	zonesConcurrency = 10
 )
 
 // zone is a DNS zone with the short form of its records.
@@ -35,6 +35,7 @@ type zoneRecord struct {
 }
 
 type dnsManager interface {
+	ZoneNames(ctx context.Context, nameFilters []string) ([]string, error)
 	AllZonesWithRecords(ctx context.Context, nameFilters []string) ([]zone, error)
 	UpdateRRSet(ctx context.Context, zone, name, recordType string, remove, add []string, ttl int) error
 }
@@ -51,29 +52,33 @@ func newGcoreClient(opts ...option.RequestOption) *gcoreClient {
 	return &gcoreClient{zones: &zones}
 }
 
+// ZoneNames lists the names of zones matching nameFilters (all zones when nil).
+func (c *gcoreClient) ZoneNames(ctx context.Context, nameFilters []string) ([]string, error) {
+	var names []string
+	pager := c.zones.ListAutoPaging(ctx, dns.ZoneListParams{
+		Name:  nameFilters,
+		Limit: param.NewOpt[int64](zonesPageLimit),
+	})
+	for pager.Next() {
+		names = append(names, pager.Current().Name)
+	}
+	if err := pager.Err(); err != nil {
+		return nil, fmt.Errorf("list zones: %w", err)
+	}
+	return names, nil
+}
+
 // AllZonesWithRecords lists zones matching nameFilters (all zones when nil) and
 // fetches the records of each zone.
 func (c *gcoreClient) AllZonesWithRecords(ctx context.Context, nameFilters []string) ([]zone, error) {
-	var names []string
-	for page := 0; page < zonesMaxPages; page++ {
-		res, err := c.zones.List(ctx, dns.ZoneListParams{
-			Name:   nameFilters,
-			Limit:  param.NewOpt[int64](zonesPageLimit),
-			Offset: param.NewOpt(int64(page * zonesPageLimit)),
-		})
-		if err != nil {
-			return nil, fmt.Errorf("list zones: %w", err)
-		}
-		for _, z := range res.Zones {
-			names = append(names, z.Name)
-		}
-		if len(res.Zones) < zonesPageLimit {
-			break
-		}
+	names, err := c.ZoneNames(ctx, nameFilters)
+	if err != nil {
+		return nil, err
 	}
 
 	zones := make([]zone, len(names))
 	gr, grCtx := errgroup.WithContext(ctx)
+	gr.SetLimit(zonesConcurrency)
 	for i, name := range names {
 		gr.Go(func() error {
 			z, err := c.zones.Get(grCtx, name)
