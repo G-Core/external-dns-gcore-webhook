@@ -1,9 +1,10 @@
 package gcoreprovider
 
 // Conversion between external-dns flat record values and the Gcore DNS API
-// "content" arrays. Ported unchanged from github.com/G-Core/gcore-dns-sdk-go
-// v0.2.9 (client_dto.go, Apache-2.0) so that records keep the exact wire format
-// and delete matching of the previous SDK. gcore-go has no equivalent helpers.
+// "content" arrays. Ported from github.com/G-Core/gcore-dns-sdk-go v0.2.9
+// (client_dto.go, Apache-2.0) so that records keep the exact wire format and
+// delete matching of the previous SDK; only the "svcb" type name is fixed.
+// gcore-go has no equivalent helpers.
 
 import (
 	"fmt"
@@ -165,7 +166,7 @@ func toRecordType(rType, content string) recordType {
 		return recordTypeCAA(content)
 	case "srv":
 		return recordTypeSRV(content)
-	case "https", "scvb": // "scvb" kept as in the previous SDK: SVCB falls through to the default
+	case "https", "svcb":
 		return recordTypeHTTPSSVCB(content)
 	}
 	return recordTypeAny(content)
