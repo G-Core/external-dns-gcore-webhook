@@ -165,6 +165,7 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 				ProviderName, ep.DNSName, ep.RecordType)
 			return
 		}
+		add = parsableTargets(ep, add)
 		if len(remove) == 0 && len(add) == 0 && ttl <= 0 {
 			return
 		}
@@ -414,6 +415,21 @@ func ttlChanged(ep *endpoint.Endpoint, old []*endpoint.Endpoint) bool {
 		}
 	}
 	return false
+}
+
+// parsableTargets drops the targets that cannot be converted to API content,
+// such as an MX value without a priority: the API rejects the whole RRset write
+// when one record has no content.
+func parsableTargets(ep *endpoint.Endpoint, targets endpoint.Targets) endpoint.Targets {
+	parsable := make(endpoint.Targets, 0, len(targets))
+	for _, t := range targets {
+		if len(contentFromValue(ep.RecordType, unescapeOwnershipTXTRecordValue(t))) == 0 {
+			log.Warnf("%s: skipping invalid %s value %q of %s", ProviderName, ep.RecordType, t, ep.DNSName)
+			continue
+		}
+		parsable = append(parsable, t)
+	}
+	return parsable
 }
 
 // unescapeTargets returns the targets as API values.

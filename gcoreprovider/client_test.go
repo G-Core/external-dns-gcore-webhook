@@ -912,3 +912,27 @@ func TestProvider_ApplyChanges_ttlOnlyUpdate(t *testing.T) {
 		}
 	}
 }
+
+// TestProvider_ApplyChanges_invalidValueIsSkipped checks that a value that
+// cannot be converted to API content is skipped and the valid ones are written.
+func TestProvider_ApplyChanges_invalidValueIsSkipped(t *testing.T) {
+	api := newFakeAPI(t, "test.com")
+	p := newTestProvider(t, api)
+
+	err := p.ApplyChanges(context.Background(), &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			endpoint.NewEndpointWithTTL("_sip._udp.test.com", "SRV", 10, "10 20 5060 sip1.test.com.", "sip2.test.com."),
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyChanges: %v", err)
+	}
+	writes := api.writes()
+	if len(writes) != 1 || requestLine(writes[0]) != "POST /dns/v2/zones/test.com/_sip._udp.test.com/SRV" {
+		t.Fatalf("writes = %+v, want one POST", writes)
+	}
+	want := []any{map[string]any{"content": []any{float64(10), float64(20), float64(5060), "sip1.test.com"}, "enabled": true}}
+	if got := writes[0].Body["resource_records"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("records:\n got  %v\n want %v", got, want)
+	}
+}
