@@ -3,7 +3,8 @@ package gcoreprovider
 // Conversion between external-dns flat record values and the Gcore DNS API
 // "content" arrays. Ported from github.com/G-Core/gcore-dns-sdk-go v0.2.9
 // (client_dto.go, Apache-2.0) so that records keep the exact wire format and
-// delete matching of the previous SDK; only the "svcb" type name is fixed.
+// delete matching of the previous SDK. Changes: the "svcb" type name is fixed,
+// and an MX, SRV or CAA value with a bad number gives no content instead of 0.
 // gcore-go has no equivalent helpers.
 
 import (
@@ -51,6 +52,17 @@ type recordType interface {
 	toContent() []any
 }
 
+// parseField parses a numeric field of a record value. bits is the size of
+// the field: 16 for the MX and SRV numbers, 8 for the CAA flags. A value that
+// is not a number or does not fit makes the whole record value invalid.
+func parseField(s string, bits int) (int64, bool) {
+	v, err := strconv.ParseUint(s, 10, bits)
+	if err != nil {
+		return 0, false
+	}
+	return int64(v), true
+}
+
 type recordTypeMX string
 
 func (mx recordTypeMX) toContent() []any {
@@ -58,11 +70,11 @@ func (mx recordTypeMX) toContent() []any {
 	if len(parts) != 2 {
 		return nil
 	}
-	content := make([]any, len(parts))
-	content[1] = parts[1]
-	content[0], _ = strconv.ParseInt(parts[0], 10, 64)
-
-	return content
+	priority, ok := parseField(parts[0], 16)
+	if !ok {
+		return nil
+	}
+	return []any{priority, parts[1]}
 }
 
 type recordTypeCAA string
@@ -72,12 +84,11 @@ func (caa recordTypeCAA) toContent() []any {
 	if len(parts) < 3 {
 		return nil
 	}
-	content := make([]any, len(parts))
-	content[1] = parts[1]
-	content[2] = strings.Join(parts[2:], " ")
-	content[0], _ = strconv.ParseInt(parts[0], 10, 64)
-
-	return content
+	flags, ok := parseField(parts[0], 8)
+	if !ok {
+		return nil
+	}
+	return []any{flags, parts[1], strings.Join(parts[2:], " ")}
 }
 
 type recordTypeHTTPSSVCB string
@@ -144,9 +155,13 @@ func (srv recordTypeSRV) toContent() []any {
 		return nil
 	}
 	content := make([]any, len(parts))
-	content[0], _ = strconv.ParseInt(parts[0], 10, 64)
-	content[1], _ = strconv.ParseInt(parts[1], 10, 64)
-	content[2], _ = strconv.ParseInt(parts[2], 10, 64)
+	for i := range 3 {
+		v, ok := parseField(parts[i], 16)
+		if !ok {
+			return nil
+		}
+		content[i] = v
+	}
 	content[3] = parts[3]
 
 	return content

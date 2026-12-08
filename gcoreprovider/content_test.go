@@ -26,6 +26,33 @@ func Test_contentFromValue(t *testing.T) {
 	}
 }
 
+// Test_contentFromValue_invalid checks that an MX, SRV or CAA value with a
+// missing field, or a number that does not parse or does not fit, gives no
+// content: such a value is skipped instead of written with a 0.
+func Test_contentFromValue_invalid(t *testing.T) {
+	tests := []struct {
+		rType, value string
+	}{
+		{"MX", "mail.test.com"},
+		{"MX", "abc mail.test.com"},
+		{"MX", "-1 mail.test.com"},
+		{"MX", "65536 mail.test.com"},
+		{"SRV", "10 20 sip.test.com"},
+		{"SRV", "x 20 5060 sip.test.com"},
+		{"SRV", "10 x 5060 sip.test.com"},
+		{"SRV", "10 20 x sip.test.com"},
+		{"SRV", "10 20 65536 sip.test.com"},
+		{"CAA", "0 issue"},
+		{"CAA", "x issue letsencrypt.org"},
+		{"CAA", "256 issue letsencrypt.org"},
+	}
+	for _, tt := range tests {
+		if got := contentFromValue(tt.rType, tt.value); got != nil {
+			t.Errorf("contentFromValue(%q, %q) = %#v, want nil", tt.rType, tt.value, got)
+		}
+	}
+}
+
 // Test_contentToString_fromJSON checks the delete-matching path: content read
 // from an API response is decoded as float64 numbers and []any params.
 func Test_contentToString_fromJSON(t *testing.T) {

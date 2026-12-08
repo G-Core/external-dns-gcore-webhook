@@ -936,3 +936,27 @@ func TestProvider_ApplyChanges_invalidValueIsSkipped(t *testing.T) {
 		t.Errorf("records:\n got  %v\n want %v", got, want)
 	}
 }
+
+// TestProvider_ApplyChanges_badNumberIsSkipped checks that a value with a
+// number that does not parse is skipped, not written with a 0.
+func TestProvider_ApplyChanges_badNumberIsSkipped(t *testing.T) {
+	api := newFakeAPI(t, "test.com")
+	p := newTestProvider(t, api)
+
+	err := p.ApplyChanges(context.Background(), &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			endpoint.NewEndpointWithTTL("test.com", "MX", 10, "10 mail1.test.com.", "abc mail2.test.com."),
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyChanges: %v", err)
+	}
+	writes := api.writes()
+	if len(writes) != 1 || requestLine(writes[0]) != "POST /dns/v2/zones/test.com/test.com/MX" {
+		t.Fatalf("writes = %+v, want one POST", writes)
+	}
+	want := []any{map[string]any{"content": []any{float64(10), "mail1.test.com"}, "enabled": true}}
+	if got := writes[0].Body["resource_records"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("records:\n got  %v\n want %v", got, want)
+	}
+}
