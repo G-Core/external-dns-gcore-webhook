@@ -16,11 +16,12 @@ package gcoreprovider
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
-	gdns "github.com/G-Core/gcore-dns-sdk-go"
+	"github.com/G-Core/gcore-go/option"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 	"sigs.k8s.io/external-dns/endpoint"
@@ -34,15 +35,12 @@ const (
 	EnvAPIToken  = "GCORE_PERMANENT_API_TOKEN"
 	logDryRun    = "[DryRun] "
 	maxTimeout   = 60 * time.Second
+	// requestTimeout bounds one API request attempt. The previous SDK used 10s;
+	// RRset writes on a large zone took close to and over 10s on a test stand.
+	// An attempt that hits the timeout is not retried.
+	requestTimeout = 20 * time.Second
+	userAgentName  = "external-dns-gcore-webhook"
 )
-
-type dnsManager interface {
-	AddZoneRRSet(ctx context.Context,
-		zone, recordName, recordType string,
-		values []gdns.ResourceRecord, ttl int, opts ...gdns.AddZoneOpt) error
-	AllZonesWithRecords(ctx context.Context, nameFilters []string) ([]gdns.Zone, error)
-	DeleteRRSetRecord(ctx context.Context, zone, name, recordType string, contents ...string) error
-}
 
 type DnsProvider struct {
 	provider.BaseProvider
@@ -50,42 +48,60 @@ type DnsProvider struct {
 	dryRun bool
 }
 
-func setClientBaseURL(client interface{}, apiUrl string) (*gdns.Client, error) {
-	c, ok := client.(*gdns.Client)
-	if !ok {
-		return nil, fmt.Errorf("type assertion to *gdns.Client failed")
-	}
-
-	var err error
-	c.BaseURL, err = url.Parse(apiUrl)
-	if err != nil {
-		return nil, fmt.Errorf("failed parsing %s url: %w", apiUrl, err)
-	}
-
-	return c, nil
-}
-
-func NewProvider(domainFilter endpoint.DomainFilter, apiUrl, apiKey string, dryRun bool) (*DnsProvider, error) {
+// NewProvider creates the Gcore DNS provider. apiUrl overrides the API root
+// (default https://api.gcore.com); version is the webhook version used in the
+// User-Agent header.
+func NewProvider(domainFilter endpoint.DomainFilter, apiUrl, apiKey, version string, dryRun bool) (*DnsProvider, error) {
 	log.Infof("%s: starting init provider: filters=%+v , dryRun=%v",
 		ProviderName, domainFilter.Filters, dryRun)
 	defer log.Infof("%s: finishing init provider", ProviderName)
 	if apiKey == "" {
 		return nil, EnvError("empty " + EnvAPIToken)
 	}
-	p := &DnsProvider{
-		client: gdns.NewClient(gdns.PermanentAPIKeyAuth(apiKey)),
-		dryRun: dryRun,
+	opts := []option.RequestOption{
+		option.WithEnvironmentProduction(),
+		option.WithAPIKey(apiKey),
+		option.WithRequestTimeout(requestTimeout),
+		option.WithMiddleware(userAgentMiddleware(version)),
 	}
-
 	if apiUrl != "" {
-		newClient, err := setClientBaseURL(p.client, apiUrl)
+		baseURL, err := apiBaseURL(apiUrl)
 		if err != nil {
 			return nil, err
 		}
-		p.client = newClient
+		log.Infof("%s: using API URL %s", ProviderName, baseURL.Redacted())
+		opts = append(opts, option.WithBaseURL(baseURL.String()))
 	}
+	return &DnsProvider{
+		client: newGcoreClient(opts...),
+		dryRun: dryRun,
+	}, nil
+}
 
-	return p, nil
+// apiBaseURL parses the GCORE_API_URL value. The value is the API root. A
+// trailing "/dns" segment is removed: the previous SDK expected the DNS API
+// root there, and gcore-go adds "dns/" to every path itself.
+func apiBaseURL(apiUrl string) (*url.URL, error) {
+	u, err := url.Parse(apiUrl)
+	if err != nil {
+		return nil, fmt.Errorf("failed parsing %s url: %w", EnvAPIURL, err)
+	}
+	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/dns")
+	u.RawPath = ""
+	return u, nil
+}
+
+// userAgentMiddleware prefixes the SDK User-Agent ("Gcore/Go <sdk-version>")
+// with the webhook name and version.
+func userAgentMiddleware(version string) option.Middleware {
+	if version == "" {
+		version = "unknown"
+	}
+	prefix := userAgentName + "/" + version
+	return func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		req.Header.Set("User-Agent", strings.TrimSpace(prefix+" "+req.Header.Get("User-Agent")))
+		return next(req)
+	}
 }
 
 func (p *DnsProvider) Records(rootCtx context.Context) ([]*endpoint.Endpoint, error) {
@@ -133,180 +149,70 @@ func (p *DnsProvider) ApplyChanges(rootCtx context.Context, changes *plan.Change
 		ProviderName, len(changes.Create), len(changes.Delete), len(changes.UpdateOld), len(changes.UpdateNew))
 	ctx, cancel := p.ctxWithMyTimeout(rootCtx)
 	defer cancel()
-	gr1, _ := errgroup.WithContext(ctx)
-	gr2, _ := errgroup.WithContext(ctx)
+	gr, _ := errgroup.WithContext(ctx)
 	extractZone := p.zoneFromDNSNameGetter()
-	appliedChanges := struct {
-		created uint
-		deleted uint
-		updated uint
-	}{}
-	// prepare zone to add changes by removing outdated records
-	for _, d := range changes.UpdateNew {
-		d := d
-		zone := extractZone(d.DNSName)
+	applied := map[string]int{}
+	// apply removes and adds targets of one endpoint with one RRset write, so an
+	// update that replaces every target keeps the RRset and its meta and pickers.
+	// A ttl above 0 is applied to the RRset; 0 keeps its TTL.
+	apply := func(action string, ep *endpoint.Endpoint, remove, add endpoint.Targets, ttl int) {
+		zone := extractZone(ep.DNSName)
 		if zone == "" {
-			continue
+			return
 		}
-		if !validDNSName(d.DNSName) {
-			log.Warnf("%s: skipping change with invalid DNS name %q", ProviderName, d.DNSName)
-			continue
+		if !validDNSName(ep.DNSName) || !validRecordType(ep.RecordType) {
+			log.Warnf("%s: skipping change with invalid DNS name %q or record type %q",
+				ProviderName, ep.DNSName, ep.RecordType)
+			return
 		}
-		recordValues := make([]string, 0)
-		errMsg := make([]string, 0)
-		// find content diff to delete
-		for _, content := range unexistingTargets(d, changes.UpdateOld, false) {
-			appliedChanges.updated++
-			msg := fmt.Sprintf("update old %s %s %s",
-				d.DNSName, d.RecordType, content)
-			if p.dryRun {
-				log.Info(logDryRun + msg)
-				continue
-			}
-			log.Debug(msg)
-			recordValues = append(recordValues, unescapeOwnershipTXTRecordValue(content))
-			errMsg = append(errMsg, msg)
+		add = parsableTargets(ep, add)
+		if len(remove) == 0 && len(add) == 0 && ttl <= 0 {
+			return
 		}
-		if len(recordValues) == 0 {
-			continue
+		applied[action] += len(remove) + len(add)
+		msg := fmt.Sprintf("%s %s %s remove=%v add=%v ttl=%d", action, ep.DNSName, ep.RecordType, remove, add, ttl)
+		if p.dryRun {
+			log.Info(logDryRun + msg)
+			return
 		}
-		gr2.Go(func() error {
-			err := errSafeWrap(strings.Join(errMsg, "; "),
-				p.client.DeleteRRSetRecord(ctx, zone, d.DNSName, d.RecordType, recordValues...))
-			log.Debugf("%s ApplyChanges.updateNew,DeleteRRSetRecord: %s %s %v ERR=%v",
-				ProviderName, d.DNSName, d.RecordType, recordValues, err)
-			return err
+		log.Debug(msg)
+		gr.Go(func() error {
+			return errSafeWrap(msg, p.client.UpdateRRSet(ctx, zone, ep.DNSName, ep.RecordType,
+				unescapeTargets(remove), unescapeTargets(add), ttl))
 		})
 	}
-	// remove deleted records
-	for _, d := range changes.Delete {
-		d := d
-		zone := extractZone(d.DNSName)
-		if zone == "" {
-			continue
+	for _, ep := range changes.UpdateNew {
+		remove, add := unexistingTargets(ep, changes.UpdateOld, false), unexistingTargets(ep, changes.UpdateOld, true)
+		ttl := 0
+		if len(remove) > 0 || len(add) > 0 || ttlChanged(ep, changes.UpdateOld) {
+			ttl = int(ep.RecordTTL)
 		}
-		if !validDNSName(d.DNSName) {
-			log.Warnf("%s: skipping change with invalid DNS name %q", ProviderName, d.DNSName)
-			continue
-		}
-		recordValues := make([]string, 0)
-		errMsg := make([]string, 0)
-		for _, content := range d.Targets {
-			appliedChanges.deleted++
-			msg := fmt.Sprintf("delete %s %s %s",
-				d.DNSName, d.RecordType, content)
-			if p.dryRun {
-				log.Info(logDryRun + msg)
-				continue
-			}
-			log.Debug(msg)
-			recordValues = append(recordValues, unescapeOwnershipTXTRecordValue(content))
-			errMsg = append(errMsg, msg)
-		}
-		gr1.Go(func() error {
-			err := errSafeWrap(strings.Join(errMsg, "; "),
-				p.client.DeleteRRSetRecord(ctx, zone, d.DNSName, d.RecordType, recordValues...))
-			log.Debugf("%s ApplyChanges.Delete,DeleteRRSetRecord: %s %s %v ERR=%v",
-				ProviderName, d.DNSName, d.RecordType, recordValues, err)
-			return err
-		})
+		apply("update", ep, remove, add, ttl)
 	}
-	// add created records
-	for _, c := range changes.Create {
-		c := c
-		zone := extractZone(c.DNSName)
-		if zone == "" {
-			continue
-		}
-		if !validDNSName(c.DNSName) {
-			log.Warnf("%s: skipping change with invalid DNS name %q", ProviderName, c.DNSName)
-			continue
-		}
-		recordValues := make([]gdns.ResourceRecord, 0)
-		errMsg := make([]string, 0)
-		for _, content := range c.Targets {
-			appliedChanges.created++
-			msg := fmt.Sprintf("create %s %s %s", c.DNSName, c.RecordType, content)
-			if p.dryRun {
-				log.Info(logDryRun + msg)
-				continue
-			}
-			log.Debug(msg)
-			rr := gdns.ResourceRecord{Enabled: true}
-			rr.SetContent(c.RecordType, unescapeOwnershipTXTRecordValue(content))
-			recordValues = append(recordValues, rr)
-			errMsg = append(errMsg, msg)
-		}
-		gr1.Go(func() error {
-			err := errSafeWrap(strings.Join(errMsg, "; "),
-				p.client.AddZoneRRSet(ctx, zone, c.DNSName, c.RecordType, recordValues, int(c.RecordTTL)))
-			log.Debugf("%s ApplyChanges.Create,AddZoneRRSet: %s %s %v ERR=%v",
-				ProviderName, c.DNSName, c.RecordType, recordValues, err)
-			return err
-		})
+	for _, ep := range changes.Delete {
+		apply("delete", ep, ep.Targets, nil, 0)
 	}
-	// wait preparing before send updates to records
-	err := gr2.Wait()
-	if err != nil {
-		return fmt.Errorf("%s: apply changes: %w", ProviderName, err)
+	for _, ep := range changes.Create {
+		apply("create", ep, nil, ep.Targets, int(ep.RecordTTL))
 	}
-	// add changes
-	for _, c := range changes.UpdateNew {
-		c := c
-		zone := extractZone(c.DNSName)
-		if zone == "" {
-			continue
-		}
-		if !validDNSName(c.DNSName) {
-			log.Warnf("%s: skipping change with invalid DNS name %q", ProviderName, c.DNSName)
-			continue
-		}
-		recordValues := make([]gdns.ResourceRecord, 0)
-		errMsg := make([]string, 0)
-		// find content diff to add
-		for _, content := range unexistingTargets(c, changes.UpdateOld, true) {
-			appliedChanges.updated++
-			msg := fmt.Sprintf("update new %s %s %s", c.DNSName, c.RecordType, content)
-			if p.dryRun {
-				log.Info(logDryRun + msg)
-				continue
-			}
-			log.Debug(msg)
-			rr := gdns.ResourceRecord{Enabled: true}
-			rr.SetContent(c.RecordType, unescapeOwnershipTXTRecordValue(content))
-			recordValues = append(recordValues, rr)
-			errMsg = append(errMsg, msg)
-		}
-		if len(recordValues) == 0 {
-			continue
-		}
-		gr1.Go(func() error {
-			err := errSafeWrap(strings.Join(errMsg, "; "),
-				p.client.AddZoneRRSet(ctx, zone, c.DNSName, c.RecordType, recordValues, int(c.RecordTTL)))
-			log.Debugf("%s ApplyChanges.UpdateNew,AddZoneRRSet: %s %s %v ERR=%v",
-				ProviderName, c.DNSName, c.RecordType, recordValues, err)
-			return err
-		})
-	}
-	err = gr1.Wait()
-	if err != nil {
+	if err := gr.Wait(); err != nil {
 		return fmt.Errorf("%s: apply changes: %w", ProviderName, err)
 	}
 	log.Infof("%s: finishing apply changes created=%d, deleted=%d, updated=%d",
-		ProviderName, appliedChanges.created, appliedChanges.deleted, appliedChanges.updated)
+		ProviderName, applied["create"], applied["delete"], applied["update"])
 	return nil
 }
 
 func (p *DnsProvider) GetDomainFilter() endpoint.DomainFilter {
 	log.Debugf("%s: GetDomainFilter", ProviderName)
-	zs, err := p.client.AllZonesWithRecords(context.Background(), nil)
+	names, err := p.client.ZoneNames(context.Background(), nil)
 	if err != nil {
 		log.Errorf("%s: ERROR GetDomainFilter: %v", ProviderName, err)
 		return endpoint.DomainFilter{}
 	}
-	domains := make([]string, 0)
-	for _, z := range zs {
-		domains = append(domains, z.Name, "."+z.Name)
+	domains := make([]string, 0, 2*len(names))
+	for _, name := range names {
+		domains = append(domains, name, "."+name)
 	}
 	defer log.Debugf("%s: GetDomainFilter: %+v", ProviderName, domains)
 	return endpoint.NewDomainFilter(domains)
@@ -318,8 +224,9 @@ func (p *DnsProvider) AdjustEndpoints(endpoints []*endpoint.Endpoint) ([]*endpoi
 		if ep == nil {
 			continue
 		}
-		if !validDNSName(ep.DNSName) {
-			log.Warnf("%s: dropping endpoint with invalid DNS name %q", ProviderName, ep.DNSName)
+		if !validDNSName(ep.DNSName) || !validRecordType(ep.RecordType) {
+			log.Warnf("%s: dropping endpoint with invalid DNS name %q or record type %q",
+				ProviderName, ep.DNSName, ep.RecordType)
 			continue
 		}
 		adjusted = append(adjusted, ep)
@@ -329,8 +236,8 @@ func (p *DnsProvider) AdjustEndpoints(endpoints []*endpoint.Endpoint) ([]*endpoi
 
 // validDNSName reports whether name is a plain hostname safe to embed in the
 // Gcore API path. It rejects "/", "..", "?", "#", whitespace and any byte
-// outside the DNS allowlist: otherwise the SDK's path.Join/Clean collapses
-// "../" and redirects the write out of the intended zone.
+// outside the DNS allowlist: the SDK puts the name into the path as is, and URL
+// resolution collapses "../", which redirects the write out of the intended zone.
 func validDNSName(name string) bool {
 	name = strings.TrimSuffix(name, ".")
 	if name == "" || len(name) > 253 {
@@ -357,6 +264,24 @@ func validDNSName(name string) bool {
 			default:
 				return false
 			}
+		}
+	}
+	return true
+}
+
+// validRecordType reports whether recordType is safe to embed in the Gcore API
+// path: 1-10 upper-case letters or digits, starting with a letter (A, AAAA,
+// CNAME, TXT, ...). Like the name, the type is put into the path as is.
+func validRecordType(recordType string) bool {
+	if recordType == "" || len(recordType) > 10 {
+		return false
+	}
+	for i, r := range recordType {
+		switch {
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9' && i > 0:
+		default:
+			return false
 		}
 	}
 	return true
@@ -480,4 +405,38 @@ func unescapeOwnershipTXTRecordValue(value string) string {
 		return value[1 : len(value)-1]
 	}
 	return value
+}
+
+// ttlChanged reports whether ep has another TTL than its version in old.
+func ttlChanged(ep *endpoint.Endpoint, old []*endpoint.Endpoint) bool {
+	for _, o := range old {
+		if o.DNSName == ep.DNSName && o.RecordType == ep.RecordType {
+			return o.RecordTTL != ep.RecordTTL
+		}
+	}
+	return false
+}
+
+// parsableTargets drops the targets that cannot be converted to API content,
+// such as an MX value without a priority: the API rejects the whole RRset write
+// when one record has no content.
+func parsableTargets(ep *endpoint.Endpoint, targets endpoint.Targets) endpoint.Targets {
+	parsable := make(endpoint.Targets, 0, len(targets))
+	for _, t := range targets {
+		if len(contentFromValue(ep.RecordType, unescapeOwnershipTXTRecordValue(t))) == 0 {
+			log.Warnf("%s: skipping invalid %s value %q of %s", ProviderName, ep.RecordType, t, ep.DNSName)
+			continue
+		}
+		parsable = append(parsable, t)
+	}
+	return parsable
+}
+
+// unescapeTargets returns the targets as API values.
+func unescapeTargets(targets endpoint.Targets) []string {
+	values := make([]string, 0, len(targets))
+	for _, t := range targets {
+		values = append(values, unescapeOwnershipTXTRecordValue(t))
+	}
+	return values
 }
